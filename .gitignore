@@ -1,0 +1,4 @@
+/bicis
+/dist
+*.exe
+coverage.out
