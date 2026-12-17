@@ -40,7 +40,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -54,16 +54,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		if len(rest) > 0 {
 			return writeError(a.Stderr, EffectiveHumanFlag(rest), &bicis.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
 		}
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
 	case "help":
-		return a.runHelp(rest)
+		return a.runHelp(ctx, rest)
 	case "version", "--version":
-		return a.runVersion(rest)
+		return a.runVersion(ctx, rest)
 	case "systems":
-		return a.runSystems(rest)
+		return a.runSystems(ctx, rest)
 	case "stations":
 		return a.runStations(ctx, rest)
 	case "status":
@@ -79,9 +79,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 }
 
-func (a *App) runHelp(args []string) int {
+func (a *App) runHelp(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -96,13 +96,13 @@ func (a *App) runHelp(args []string) int {
 	if !ok {
 		return writeError(a.Stderr, false, &bicis.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
 	}
-	if _, err := io.WriteString(a.Stdout, text); err != nil {
+	if err := writeBytesContext(ctx, a.Stdout, []byte(text)); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
-func (a *App) runVersion(args []string) int {
+func (a *App) runVersion(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("version")
 	var human bool
@@ -115,12 +115,12 @@ func (a *App) runVersion(args []string) int {
 		return writeError(a.Stderr, human, &bicis.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
 	if human {
-		if _, err := fmt.Fprintf(a.Stdout, "bicis-cli %s\n", sanitizeText(a.Version)); err != nil {
+		if err := writeBytesContext(ctx, a.Stdout, []byte(fmt.Sprintf("bicis-cli %s\n", sanitizeText(a.Version)))); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, map[string]string{"name": "bicis-cli", "version": a.Version}); err != nil {
+	if err := writeJSON(ctx, a.Stdout, map[string]string{"name": "bicis-cli", "version": a.Version}); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -139,7 +139,7 @@ func (a *App) runMCP(ctx context.Context, args []string) int {
 	return ExitOK
 }
 
-func (a *App) runSystems(args []string) int {
+func (a *App) runSystems(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("systems")
 	var (
@@ -177,12 +177,12 @@ func (a *App) runSystems(args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderSystemsHuman(a.Stdout, res); err != nil {
+		if err := renderSystemsHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -292,12 +292,12 @@ func (a *App) runStations(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderStationsHuman(a.Stdout, res); err != nil {
+		if err := renderStationsHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -351,12 +351,12 @@ func (a *App) runStatus(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderStationStatusHuman(a.Stdout, res); err != nil {
+		if err := renderStationStatusHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -470,12 +470,12 @@ func (a *App) runNearby(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderNearbyHuman(a.Stdout, res); err != nil {
+		if err := renderNearbyHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -524,12 +524,12 @@ func (a *App) runSummary(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderSummaryHuman(a.Stdout, sum); err != nil {
+		if err := renderSummaryHuman(ctx, a.Stdout, sum); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, sum); err != nil {
+	if err := writeJSON(ctx, a.Stdout, sum); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -603,12 +603,14 @@ func looksLikeNegativeNumber(s string) bool {
 }
 
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
+// rejects repeated occurrences of value flags across single/double-dash aliases,
 // rejects empty/whitespace values on EVERY value-flag occurrence, rejects invalid UTF-8 tokens,
 // and accepts negative coordinates (e.g. --lon -3.7038) on signedNumFlags while still rejecting
 // option-looking tokens after value-taking flags.
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
+	seenValFlags := make(map[string]bool)
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -627,11 +629,16 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 			name := tok[:eq]
 			val := tok[eq+1:]
 			if valFlags[name] {
+				canon := canonicalFlagName(name)
+				if seenValFlags[canon] {
+					return nil, &bicis.ValidationError{Message: fmt.Sprintf("flag %s must not be specified multiple times", canon)}
+				}
+				seenValFlags[canon] = true
 				if !utf8.ValidString(val) {
-					return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(name))}
+					return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canon)}
 				}
 				if strings.TrimSpace(val) == "" {
-					return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(name))}
+					return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 				}
 				flagArgs = append(flagArgs, tok)
 				continue
@@ -647,6 +654,11 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 			continue
 		}
 		if valFlags[tok] {
+			canon := canonicalFlagName(tok)
+			if seenValFlags[canon] {
+				return nil, &bicis.ValidationError{Message: fmt.Sprintf("flag %s must not be specified multiple times", canon)}
+			}
+			seenValFlags[canon] = true
 			if i+1 >= len(args) {
 				return nil, &bicis.ValidationError{Message: fmt.Sprintf("flag %s requires a value", tok)}
 			}
@@ -656,10 +668,10 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 				return nil, &bicis.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
 			if !utf8.ValidString(next) {
-				return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(tok))}
+				return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canon)}
 			}
 			if strings.TrimSpace(next) == "" {
-				return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(tok))}
+				return nil, &bicis.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
@@ -675,14 +687,14 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 	return posArgs, nil
 }
 
-func writeUsage(w io.Writer) error {
-	const usage = `bicis — Spain Public Bike-Sharing Network (GBFS v2.3 & v3.0) CLI & read-only stdio MCP server
+func writeUsage(ctx context.Context, w io.Writer) error {
+	const usage = `bicis — Spain Bike-Sharing Network (GBFS v2.3 & v3.0) CLI & read-only stdio MCP server
 
 Usage:
   bicis <command> [flags]
 
 Commands:
-  systems                         List the 25 verified Spanish public bike-sharing systems (offline registry)
+  systems                         List the 25 registered Spanish GBFS bike-sharing systems (offline registry)
   stations                        List live stations & availability for one system
   status                          Fetch live availability for a specific station ID
   nearby                          Find nearest live stations around WGS84 Spain coordinates
@@ -697,19 +709,19 @@ Common flags:
 
 Exit codes:
   0  Success
-  1  Upstream, network, origin-guard, rate-limit (403/429), malformed response, or stdout write error
+  1  Upstream, network, origin-guard, rate-limit (403/429), malformed response, cancellation, or stdout write error
   2  Invalid arguments, coordinates, flags, numeric bounds, or invalid BICIS_BASE_URL
   3  System or station not found, or ambiguous system identifier
 `
-	_, err := io.WriteString(w, usage)
-	return err
+	return writeBytesContext(ctx, w, []byte(usage))
 }
 
 func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "systems":
 		return "Usage: bicis systems [--city <name>] [--region <name>] [--version 2.3|3.0] [--human]\n" +
-			"List Spain's 25 verified public bike-sharing systems from the embedded MobilityData GBFS registry (no network call).\n" +
+			"List the 25 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (no network call).\n" +
+			"Includes 23 municipal/metropolitan services, lovesharing (commercial/hotel-hosted Canarias network), and bizkaibizi4 (demo feed excluded from unscoped nearby).\n" +
 			"Note: Barcelona Bicing is intentionally excluded due to samuelcorsan/reforma-digital issue #267; metropolitan AMBici is included.\n", true
 	case "stations":
 		return "Usage: bicis stations --system <id> [--query <text>] [--min-bikes <n>] [--min-docks <n>]\n" +

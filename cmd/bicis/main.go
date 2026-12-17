@@ -49,8 +49,20 @@ func resolveVersion() string {
 func main() {
 	ignoreSIGPIPE()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sigCh:
+			// Restore default OS signal disposition immediately so a repeated signal terminates promptly.
+			signal.Stop(sigCh)
+			cancel()
+		case <-ctx.Done():
+			signal.Stop(sigCh)
+		}
+	}()
 
 	var opts []bicis.ClientOption
 	if rawEnvURL, ok := os.LookupEnv("BICIS_BASE_URL"); ok {

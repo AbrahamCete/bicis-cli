@@ -297,8 +297,8 @@ func newMockGBFSServer(t *testing.T) *httptest.Server {
 
 		// Second Madrid-area system (bibo) returning 503 for partial-failure nearby test
 		case "/bibo/gbfs.json":
-			w.WriteHeader(http.StatusServiceUnavailable)
 			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":"maintenance"}`))
 
 		case "/bicinrivas/gbfs.json":
@@ -577,20 +577,49 @@ func TestHTTPResilienceRetryAndStrictJSON(t *testing.T) {
 	})
 
 	t.Run("duplicate keys and unpaired surrogates rejected", func(t *testing.T) {
-		for _, payload := range []string{
-			`{"version":"3.0","version":"3.0","data":{"feeds":[]}}`,
-			`{"version":"3.0","data":{"feeds":[{"name":"station_information","url":"\uD800"}]}}`,
-		} {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte(payload))
-			}))
-			c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
-			_, err := c.Summary(context.Background(), "bicimad")
-			srv.Close()
-			var ue *UpstreamError
-			if !errors.As(err, &ue) {
-				t.Fatalf("expected UpstreamError for %q, got %v", payload, err)
-			}
+		cases := []struct {
+			name     string
+			wantSub  string
+			makeBody func(origin string) string
+		}{
+			{
+				name:    "duplicate key in valid discovery",
+				wantSub: "duplicate",
+				makeBody: func(origin string) string {
+					return fmt.Sprintf(`{"version":"3.0","version":"3.0","data":{"feeds":[{"name":"station_information","url":"%s/i"},{"name":"station_status","url":"%s/s"}]}}`, origin, origin)
+				},
+			},
+			{
+				name:    "unpaired surrogate in valid discovery",
+				wantSub: "surrogate",
+				makeBody: func(origin string) string {
+					return fmt.Sprintf(`{"version":"3.0","data":{"feeds":[{"name":"station_information","url":"%s/i?x=\uD800"},{"name":"station_status","url":"%s/s"}]}}`, origin, origin)
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				var srv *httptest.Server
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					_, _ = w.Write([]byte(tc.makeBody(srv.URL)))
+				}))
+				defer srv.Close()
+
+				c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+				_, err := c.Summary(context.Background(), "bicimad")
+				var ue *UpstreamError
+				if !errors.As(err, &ue) {
+					t.Fatalf("expected UpstreamError, got %v", err)
+				}
+				if !strings.Contains(strings.ToLower(ue.Message), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantSub, ue.Message)
+				}
+				if hits.Load() != 1 {
+					t.Fatalf("expected exactly 1 attempt, got %d", hits.Load())
+				}
+			})
 		}
 	})
 
@@ -649,11 +678,14 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live Summary(ambici) failed: %v", err)
 		}
-		if sum.TotalStations < 100 || sum.TotalBikesAvailable == nil {
+		if sum.Feed.GBFSVersion != "2.3" {
+			t.Fatalf("expected AMBici GBFSVersion 2.3, got %q", sum.Feed.GBFSVersion)
+		}
+		if sum.TotalStations < 100 || sum.TotalBikesAvailable == nil || sum.TotalDocksAvailable == nil {
 			t.Fatalf("unexpected live AMBici summary: %+v", sum)
 		}
-		t.Logf("AMBici live: version=%s stations=%d bikes=%d docks=%d updated=%s",
-			sum.Feed.GBFSVersion, sum.TotalStations, *sum.TotalBikesAvailable, *sum.TotalDocksAvailable, sum.Feed.LastUpdated)
+		t.Logf("AMBici live: version=%s stations=%d bikes=%d usable_bikes=%v docks=%d updated=%s",
+			sum.Feed.GBFSVersion, sum.TotalStations, *sum.TotalBikesAvailable, sum.UsableBikesAvailable, *sum.TotalDocksAvailable, sum.Feed.StationStatusUpdated)
 	})
 
 	// 2. Live GBFS v3.0 system (BiciMAD - Madrid)
@@ -661,6 +693,9 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 		res, err := c.Stations(ctx, "bicimad", StationsOptions{Sort: "bikes", Limit: 5})
 		if err != nil {
 			t.Fatalf("live Stations(bicimad) failed: %v", err)
+		}
+		if res.Feed.GBFSVersion != "3.0" {
+			t.Fatalf("expected BiciMAD GBFSVersion 3.0, got %q", res.Feed.GBFSVersion)
 		}
 		if res.TotalStations < 500 || res.Count != 5 {
 			t.Fatalf("unexpected live BiciMAD result: total=%d count=%d", res.TotalStations, res.Count)
@@ -679,11 +714,14 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live Summary(valenbisi) failed: %v", err)
 		}
-		if sum.TotalStations < 200 || sum.TotalBikesAvailable == nil {
+		if sum.Feed.GBFSVersion != "3.0" {
+			t.Fatalf("expected Valenbisi GBFSVersion 3.0, got %q", sum.Feed.GBFSVersion)
+		}
+		if sum.TotalStations < 200 || sum.TotalBikesAvailable == nil || sum.TotalDocksAvailable == nil {
 			t.Fatalf("unexpected live Valenbisi summary: %+v", sum)
 		}
-		t.Logf("Valenbisi live: version=%s stations=%d bikes=%d docks=%d",
-			sum.Feed.GBFSVersion, sum.TotalStations, *sum.TotalBikesAvailable, *sum.TotalDocksAvailable)
+		t.Logf("Valenbisi live: version=%s stations=%d bikes=%d docks=%d status_ttl=%v",
+			sum.Feed.GBFSVersion, sum.TotalStations, *sum.TotalBikesAvailable, *sum.TotalDocksAvailable, sum.Feed.StationStatusTTL)
 	})
 
 	// 4. Live GBFS v3.0 system (MugiBIKE - Vitoria-Gasteiz, Fifteen)
@@ -691,6 +729,9 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 		sum, err := c.Summary(ctx, "mugibike")
 		if err != nil {
 			t.Fatalf("live Summary(mugibike) failed: %v", err)
+		}
+		if sum.Feed.GBFSVersion != "3.0" {
+			t.Fatalf("expected MugiBIKE GBFSVersion 3.0, got %q", sum.Feed.GBFSVersion)
 		}
 		if sum.TotalStations < 5 {
 			t.Fatalf("unexpected live MugiBIKE summary: %+v", sum)
@@ -706,6 +747,9 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 		}
 		if near.Count == 0 {
 			t.Fatalf("expected nearby stations near Puerta del Sol")
+		}
+		if len(near.SystemFeeds) == 0 {
+			t.Fatalf("expected per-system freshness metadata in live Nearby result")
 		}
 		t.Logf("Nearby Sol: count=%d closest=%s (%dm)", near.Count, near.Stations[0].Name, near.Stations[0].DistanceM)
 	})

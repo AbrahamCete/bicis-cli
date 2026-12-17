@@ -25,12 +25,17 @@ const (
 	maxInflightToolCalls        = 16
 	defaultToolTimeout          = 25 * time.Second
 	eofDrainTimeout             = 5 * time.Second
+	defaultWriteAdmissionWait   = 2 * time.Second
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
+	maxMCPResponseBytes         = 4 << 20 // 4 MiB serialized response cap
+	maxQueuedBytes              = 8 << 20 // 8 MiB total outbound queue byte cap
 	maxJSONValidationDepth      = 64
 	defaultMCPStationsLimit     = 50
 	defaultMCPNearbyLimit       = 10
 	defaultMCPNearbyRadiusKm    = 1.0
+	maxMCPQueryLen              = 200
+	maxMCPStationIDLen          = 128
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -96,19 +101,191 @@ type inflightEntry struct {
 	token          uint64
 	cancel         context.CancelFunc
 	clientCanceled *atomic.Bool
+	isTool         bool
+}
+
+type outboundMsg struct {
+	payload   []byte
+	releaseID string
+	token     uint64
+}
+
+type outboundQueue struct {
+	mu          sync.Mutex
+	items       []outboundMsg
+	queuedBytes int
+	maxMsgs     int
+	maxBytes    int
+	closed      bool
+	undelivered int
+	notEmpty    chan struct{}
+	notFull     chan struct{}
+}
+
+func newOutboundQueue(maxMsgs, maxBytes int) *outboundQueue {
+	return &outboundQueue{
+		maxMsgs:  maxMsgs,
+		maxBytes: maxBytes,
+		notEmpty: make(chan struct{}),
+		notFull:  make(chan struct{}),
+	}
+}
+
+func (q *outboundQueue) notifyNotEmptyLocked() {
+	close(q.notEmpty)
+	q.notEmpty = make(chan struct{})
+}
+
+func (q *outboundQueue) notifyNotFullLocked() {
+	close(q.notFull)
+	q.notFull = make(chan struct{})
+}
+
+func (q *outboundQueue) enqueue(ctx context.Context, msg outboundMsg, waitBudget time.Duration, writerDone <-chan struct{}, getWriteErr func() error) error {
+	if len(msg.payload) > q.maxBytes {
+		q.mu.Lock()
+		q.undelivered++
+		q.mu.Unlock()
+		return errors.New("outbound response exceeded queue byte cap")
+	}
+	var deadline time.Time
+	if waitBudget > 0 {
+		deadline = time.Now().Add(waitBudget)
+	}
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.undelivered++
+			q.mu.Unlock()
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			return io.ErrClosedPipe
+		}
+		if len(q.items) < q.maxMsgs && (len(q.items) == 0 || q.queuedBytes+len(msg.payload) <= q.maxBytes) {
+			q.items = append(q.items, msg)
+			q.queuedBytes += len(msg.payload)
+			q.notifyNotEmptyLocked()
+			q.mu.Unlock()
+			return nil
+		}
+		waitCh := q.notFull
+		q.mu.Unlock()
+
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if waitBudget > 0 {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				q.mu.Lock()
+				q.undelivered++
+				q.mu.Unlock()
+				return errors.New("stdout backpressure: output queue full (undelivered responses)")
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
+		}
+
+		select {
+		case <-waitCh:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-writerDone:
+			if timer != nil {
+				timer.Stop()
+			}
+			q.mu.Lock()
+			q.undelivered++
+			q.mu.Unlock()
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			return io.ErrClosedPipe
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			q.mu.Lock()
+			q.undelivered++
+			q.mu.Unlock()
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			return errors.New("stdout write canceled with undelivered response")
+		case <-timerCh:
+			q.mu.Lock()
+			q.undelivered++
+			q.mu.Unlock()
+			return errors.New("stdout backpressure: output queue full (undelivered responses)")
+		}
+	}
+}
+
+func (q *outboundQueue) pop() (outboundMsg, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			msg := q.items[0]
+			q.items[0] = outboundMsg{}
+			q.items = q.items[1:]
+			q.queuedBytes -= len(msg.payload)
+			q.notifyNotFullLocked()
+			q.mu.Unlock()
+			return msg, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return outboundMsg{}, false
+		}
+		waitCh := q.notEmpty
+		q.mu.Unlock()
+		<-waitCh
+	}
+}
+
+func (q *outboundQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.notifyNotEmptyLocked()
+		q.notifyNotFullLocked()
+	}
+	q.mu.Unlock()
+}
+
+func (q *outboundQueue) drainRemaining() []outboundMsg {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	rem := q.items
+	if len(rem) > 0 {
+		q.undelivered += len(rem)
+	}
+	q.items = nil
+	q.queuedBytes = 0
+	q.notifyNotFullLocked()
+	return rem
+}
+
+func (q *outboundQueue) hasUndelivered() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.undelivered > 0 || len(q.items) > 0
 }
 
 type serveOptions struct {
-	toolTimeout          time.Duration
-	eofDrainTimeout      time.Duration
-	writeShutdownTimeout time.Duration
+	toolTimeout           time.Duration
+	eofDrainTimeout       time.Duration
+	writeAdmissionTimeout time.Duration
+	writeShutdownTimeout  time.Duration
 }
 
 func defaultServeOptions() serveOptions {
 	return serveOptions{
-		toolTimeout:          defaultToolTimeout,
-		eofDrainTimeout:      eofDrainTimeout,
-		writeShutdownTimeout: defaultWriteShutdownTimeout,
+		toolTimeout:           defaultToolTimeout,
+		eofDrainTimeout:       eofDrainTimeout,
+		writeAdmissionTimeout: defaultWriteAdmissionWait,
+		writeShutdownTimeout:  defaultWriteShutdownTimeout,
 	}
 }
 
@@ -129,6 +306,12 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 	}
 	if opts.eofDrainTimeout <= 0 {
 		opts.eofDrainTimeout = eofDrainTimeout
+	}
+	if opts.writeAdmissionTimeout <= 0 {
+		opts.writeAdmissionTimeout = defaultWriteAdmissionWait
+		if opts.eofDrainTimeout < opts.writeAdmissionTimeout {
+			opts.writeAdmissionTimeout = opts.eofDrainTimeout
+		}
 	}
 	if opts.writeShutdownTimeout <= 0 {
 		opts.writeShutdownTimeout = defaultWriteShutdownTimeout
@@ -152,54 +335,129 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	var inflightMu sync.Mutex
+	inflight := map[string]inflightEntry{}
+	inflightToolCount := 0
+	var tokenSeq atomic.Uint64
+
+	releaseID := func(idKey string, tok uint64) {
+		if idKey == "" || tok == 0 {
+			return
+		}
+		inflightMu.Lock()
+		if cur, exists := inflight[idKey]; exists && cur.token == tok {
+			delete(inflight, idKey)
+			if cur.isTool && inflightToolCount > 0 {
+				inflightToolCount--
+			}
+		}
+		inflightMu.Unlock()
+	}
+
+	reserveID := func(idKey string, cancel context.CancelFunc, clientCanceled *atomic.Bool, isTool bool) (uint64, int, bool) {
+		inflightMu.Lock()
+		defer inflightMu.Unlock()
+		if _, dup := inflight[idKey]; dup {
+			return 0, -32600, false
+		}
+		if isTool && inflightToolCount >= maxInflightToolCalls {
+			return 0, -32000, false
+		}
+		tok := tokenSeq.Add(1)
+		inflight[idKey] = inflightEntry{
+			token:          tok,
+			cancel:         cancel,
+			clientCanceled: clientCanceled,
+			isTool:         isTool,
+		}
+		if isTool {
+			inflightToolCount++
+		}
+		return tok, 0, true
+	}
+
+	outQ := newOutboundQueue(writerQueueCapacity, maxQueuedBytes)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for payload := range outCh {
-			if _, err := stdout.Write(payload); err != nil {
+		for {
+			msg, ok := outQ.pop()
+			if !ok {
+				return
+			}
+			_, err := stdout.Write(msg.payload)
+			releaseID(msg.releaseID, msg.token)
+			if err != nil {
 				setWriteErr(err)
 				sessionCancel()
+				for _, rem := range outQ.drainRemaining() {
+					releaseID(rem.releaseID, rem.token)
+				}
 				return
 			}
 		}
 	}()
 
-	send := func(resp rpcResponse) error {
-		if err := getWriteErr(); err != nil {
-			return err
-		}
+	encodeResp := func(resp rpcResponse) ([]byte, error) {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
+			return nil, err
+		}
+		return bicis.EscapeJSONDisplayControls(buf.Bytes()), nil
+	}
+
+	sendWithRelease := func(resp rpcResponse, idKey string, tok uint64) error {
+		if err := getWriteErr(); err != nil {
+			releaseID(idKey, tok)
 			return err
 		}
-		payload := buf.Bytes()
-		select {
-		case outCh <- payload:
-			return nil
-		case <-writerDone:
-			if err := getWriteErr(); err != nil {
-				return err
-			}
-			return io.ErrClosedPipe
-		case <-sessionCtx.Done():
-			return getWriteErr()
+		payload, err := encodeResp(resp)
+		if err != nil {
+			releaseID(idKey, tok)
+			return err
 		}
+		err = outQ.enqueue(sessionCtx, outboundMsg{
+			payload:   payload,
+			releaseID: idKey,
+			token:     tok,
+		}, opts.writeAdmissionTimeout, writerDone, getWriteErr)
+		if err != nil {
+			releaseID(idKey, tok)
+			return err
+		}
+		return nil
+	}
+
+	sendNull := func(resp rpcResponse) error {
+		return sendWithRelease(resp, "", 0)
+	}
+
+	// sendInline reserves idKey until the writer finishes delivering resp.
+	// If idKey collides with an already-active request, emits a null-ID -32600 rejection instead.
+	sendInline := func(idKey string, resp rpcResponse) error {
+		tok, code, ok := reserveID(idKey, nil, nil, false)
+		if !ok {
+			if code == -32600 {
+				return sendNull(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &rpcError{Code: -32600, Message: "invalid request: duplicate active request id"},
+				})
+			}
+		}
+		return sendWithRelease(resp, idKey, tok)
 	}
 
 	events := make(chan readEvent, 1)
 	go readFrames(sessionCtx, stdin, events)
 
-	var inflightMu sync.Mutex
-	inflight := map[string]inflightEntry{}
-	var tokenSeq atomic.Uint64
 	sem := make(chan struct{}, maxConcurrentToolCalls)
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(deadline time.Time, boundedDrain bool) {
+	waitWorkers := func(deadline time.Time, boundedDrain bool) (timedOut bool) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -208,24 +466,27 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 		if !boundedDrain {
 			sessionCancel()
 			<-done
-			return
+			return false
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			sessionCancel()
 			<-done
-			return
+			return true
 		}
 		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 		select {
 		case <-done:
+			return false
 		case <-ctx.Done():
 			sessionCancel()
 			<-done
+			return false
 		case <-timer.C:
 			sessionCancel()
 			<-done
+			return true
 		}
 	}
 
@@ -235,47 +496,65 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 		if boundedDrain {
 			deadline = time.Now().Add(drain)
 		}
-		waitWorkers(deadline, boundedDrain)
-		close(outCh)
+		workersTimedOut := waitWorkers(deadline, boundedDrain)
+		outQ.close()
 
+		flushWait := opts.writeShutdownTimeout
 		if boundedDrain && ctx.Err() == nil {
-			remaining := time.Until(deadline)
-			if remaining > 0 {
-				timer := time.NewTimer(remaining)
-				defer timer.Stop()
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				case <-ctx.Done():
-				case <-timer.C:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
-				}
-			} else {
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				default:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
-				}
+			if rem := time.Until(deadline); rem > flushWait {
+				flushWait = rem
 			}
 		}
 
-		timer := time.NewTimer(opts.writeShutdownTimeout)
+		writerFinished := false
+		timer := time.NewTimer(flushWait)
 		defer timer.Stop()
 		select {
 		case <-writerDone:
+			writerFinished = true
+		case <-ctx.Done():
+			// Give a brief grace window for writer if it is not blocked.
+			grace := time.NewTimer(opts.writeShutdownTimeout)
+			defer grace.Stop()
+			select {
+			case <-writerDone:
+				writerFinished = true
+			case <-grace.C:
+			}
 		case <-timer.C:
+		}
+
+		if werr := getWriteErr(); werr != nil {
+			return werr
+		}
+		if !writerFinished {
+			sessionCancel()
+			for _, rem := range outQ.drainRemaining() {
+				releaseID(rem.releaseID, rem.token)
+			}
+			return errors.New("stdout flush timed out during shutdown with undelivered data")
+		}
+		if outQ.hasUndelivered() {
+			return errors.New("shutdown aborted with undelivered stdout data")
+		}
+		if workersTimedOut {
+			return errors.New("in-flight tool call did not complete before EOF drain timeout")
+		}
+		return nil
+	}
+
+	failAndShutdown := func(err error) error {
+		sessionCancel()
+		if werr := shutdown(0); werr != nil && err == nil {
+			return werr
+		}
+		if err != nil {
+			return err
 		}
 		return getWriteErr()
 	}
+
+	const maxChildDepth = maxJSONValidationDepth - 1
 
 	for {
 		var ev readEvent
@@ -296,15 +575,12 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			return ev.err
 		}
 		if ev.tooLarge {
-			if err := send(rpcResponse{
+			if err := sendNull(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: frame exceeds %d-byte limit", maxFrameBytes)},
 			}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+				return failAndShutdown(err)
 			}
 			continue
 		}
@@ -314,49 +590,50 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			continue
 		}
 		if !utf8.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 		if !json.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 		if trimmed[0] != '{' {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
+
+		idRaw, hasID := raw["id"]
+		var idKey string
+		var validID bool
+		if hasID {
+			idKey, validID = canonicalRequestID(idRaw)
+		}
+
+		// Validate non-params extension members uniformly (nesting depth <= 64 from root + no unpaired surrogates).
 		extErr := error(nil)
 		for k, v := range raw {
 			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
 				continue
 			}
-			if err := validateJSONStreaming(sessionCtx, v, maxJSONValidationDepth); err != nil {
+			if bicis.HasUnpairedSurrogateEscape(v) {
+				extErr = errors.New("unpaired UTF-16 surrogate escape")
+				break
+			}
+			if err := validateJSONStreaming(sessionCtx, v, maxChildDepth); err != nil {
 				if sessionCtx.Err() != nil {
 					return shutdown(0)
 				}
@@ -365,46 +642,46 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			}
 		}
 		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
+			if hasID && validID {
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+					return failAndShutdown(err)
 				}
-				return err
+			} else {
+				if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+					return failAndShutdown(err)
+				}
 			}
 			continue
 		}
 
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || bicis.HasUnpairedSurrogateEscape(rawJrpc) || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 		var method string
 		if rawMethod, ok := raw["method"]; !ok || bicis.HasUnpairedSurrogateEscape(rawMethod) || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 
-		idRaw, hasID := raw["id"]
 		if !hasID {
 			if method == "notifications/cancelled" {
-				if p, ok := raw["params"]; ok {
-					if err := validateJSONStreaming(sessionCtx, p, maxJSONValidationDepth); err == nil {
+				if p, ok := raw["params"]; ok && !bicis.HasUnpairedSurrogateEscape(p) {
+					if err := validateJSONStreaming(sessionCtx, p, maxChildDepth); err == nil {
 						if key, ok := parseCancelledNotificationParams(p); ok {
 							inflightMu.Lock()
-							if entry, exists := inflight[key]; exists {
-								entry.clientCanceled.Store(true)
-								entry.cancel()
+							if entry, exists := inflight[key]; exists && entry.isTool {
+								if entry.clientCanceled != nil {
+									entry.clientCanceled.Store(true)
+								}
+								if entry.cancel != nil {
+									entry.cancel()
+								}
 							}
 							inflightMu.Unlock()
 						}
@@ -414,41 +691,39 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			continue
 		}
 
-		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a string or integer"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a string or integer"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 
+		// Reject collisions against any active (in-flight or queued) request ID with a null-ID -32600 error
+		// so the server NEVER emits a second terminal response attributable to the first ID.
 		inflightMu.Lock()
 		_, dupInflight := inflight[idKey]
 		inflightMu.Unlock()
 		if dupInflight {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate active request id"}}); err != nil {
+				return failAndShutdown(err)
 			}
 			continue
 		}
 
 		params, hasParams := raw["params"]
 		if hasParams {
-			if err := validateJSONStreaming(sessionCtx, params, maxJSONValidationDepth); err != nil {
+			if bicis.HasUnpairedSurrogateEscape(params) {
+				if serr := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: unpaired UTF-16 surrogate escape"}}); serr != nil {
+					return failAndShutdown(serr)
+				}
+				continue
+			}
+			if err := validateJSONStreaming(sessionCtx, params, maxChildDepth); err != nil {
 				if sessionCtx.Err() != nil {
 					return shutdown(0)
 				}
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return serr
+				if serr := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
+					return failAndShutdown(serr)
 				}
 				continue
 			}
@@ -457,11 +732,8 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 		switch method {
 		case "initialize":
 			if initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
+					return failAndShutdown(err)
 				}
 				continue
 			}
@@ -469,109 +741,73 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			if okInit {
 				initialized = true
 			}
-			if err := send(resp); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendInline(idKey, resp); err != nil {
+				return failAndShutdown(err)
 			}
 
 		case "ping":
 			if hasParams {
 				if err := validateEmptyObjectParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
-						if werr := shutdown(0); werr != nil {
-							return werr
-						}
-						return serr
+					if serr := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
+						return failAndShutdown(serr)
 					}
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
+				return failAndShutdown(err)
 			}
 
 		case "tools/list":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+					return failAndShutdown(err)
 				}
 				continue
 			}
 			if hasParams {
 				if err := validateToolsListParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
-						if werr := shutdown(0); werr != nil {
-							return werr
-						}
-						return serr
+					if serr := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
+						return failAndShutdown(serr)
 					}
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
+				return failAndShutdown(err)
 			}
 
 		case "tools/call":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+					return failAndShutdown(err)
 				}
 				continue
 			}
 			if !hasParams {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
+					return failAndShutdown(err)
 				}
 				continue
 			}
 
 			reqCtx, cancel := context.WithTimeout(sessionCtx, opts.toolTimeout)
-			tok := tokenSeq.Add(1)
 			clientCanceled := &atomic.Bool{}
 
-			inflightMu.Lock()
-			if _, dup := inflight[idKey]; dup {
-				inflightMu.Unlock()
+			tok, errCode, okReserve := reserveID(idKey, cancel, clientCanceled, true)
+			if !okReserve {
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
+				if errCode == -32600 {
+					if err := sendNull(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate active request id"}}); err != nil {
+						return failAndShutdown(err)
 					}
-					return err
+					continue
+				}
+				if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
+					return failAndShutdown(err)
 				}
 				continue
 			}
-			if len(inflight) >= maxInflightToolCalls {
-				inflightMu.Unlock()
-				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
-				}
-				continue
-			}
-			inflight[idKey] = inflightEntry{token: tok, cancel: cancel, clientCanceled: clientCanceled}
-			inflightMu.Unlock()
 
 			idCopy := append(json.RawMessage(nil), idRaw...)
 			paramsCopy := append(json.RawMessage(nil), params...)
@@ -579,13 +815,12 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				handedToWriter := false
 				defer func() {
 					cancel()
-					inflightMu.Lock()
-					if cur, exists := inflight[idKey]; exists && cur.token == tok {
-						delete(inflight, idKey)
+					if !handedToWriter {
+						releaseID(idKey, tok)
 					}
-					inflightMu.Unlock()
 				}()
 
 				select {
@@ -593,12 +828,14 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						if sendWithRelease(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true), idKey, tok) == nil {
+							handedToWriter = true
+						}
 					}
 					return
 				}
@@ -608,26 +845,27 @@ func serveStdio(ctx context.Context, client *bicis.Client, version string, stdin
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					if sendWithRelease(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true), idKey, tok) == nil {
+						handedToWriter = true
+					}
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				if sendWithRelease(resp, idKey, tok) == nil {
+					handedToWriter = true
+				}
 			}()
 
 		default:
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
-				if werr := shutdown(0); werr != nil {
-					return werr
-				}
-				return err
+			if err := sendInline(idKey, rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
+				return failAndShutdown(err)
 			}
 		}
 	}
@@ -875,7 +1113,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -885,7 +1123,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 					seenKeys:  make(map[string]struct{}),
 				})
 			case '[':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -1136,7 +1374,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "bicis_list_systems",
-			Description: "List Spain's 25 verified public bike-sharing systems from the embedded MobilityData GBFS registry (offline; excludes Barcelona Bicing per issue #267, includes metropolitan AMBici). Optionally filter by city, region, or GBFS version.",
+			Description: "List the 25 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (offline; 23 municipal/metropolitan services, lovesharing commercial Canarias network, and bizkaibizi4 demo feed excluded from unscoped nearby; Barcelona Bicing excluded per issue #267). Optionally filter by city, region, or GBFS version.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1255,7 +1493,7 @@ func decodeString(raw json.RawMessage, name string) (string, error) {
 	return s, nil
 }
 
-func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (string, error) {
+func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string, maxLen int) (string, error) {
 	raw, ok := fields[name]
 	if !ok {
 		return "", fmt.Errorf("%s is required", name)
@@ -1267,13 +1505,16 @@ func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (str
 	if bicis.HasInvalidInputText(s) {
 		return "", fmt.Errorf("%s must not contain control characters", name)
 	}
+	if maxLen > 0 && utf8.RuneCountInString(s) > maxLen {
+		return "", fmt.Errorf("%s must be at most %d characters", name, maxLen)
+	}
 	if strings.TrimSpace(s) == "" {
 		return "", fmt.Errorf("%s must not be blank", name)
 	}
 	return s, nil
 }
 
-func decodeOptionalNonBlank(fields map[string]json.RawMessage, name string) (string, bool, error) {
+func decodeOptionalNonBlank(fields map[string]json.RawMessage, name string, maxLen int) (string, bool, error) {
 	raw, ok := fields[name]
 	if !ok {
 		return "", false, nil
@@ -1284,6 +1525,9 @@ func decodeOptionalNonBlank(fields map[string]json.RawMessage, name string) (str
 	}
 	if bicis.HasInvalidInputText(s) {
 		return "", false, fmt.Errorf("%s must not contain control characters", name)
+	}
+	if maxLen > 0 && utf8.RuneCountInString(s) > maxLen {
+		return "", false, fmt.Errorf("%s must be at most %d characters", name, maxLen)
 	}
 	if strings.TrimSpace(s) == "" {
 		return "", false, fmt.Errorf("%s must not be blank", name)
@@ -1332,14 +1576,33 @@ func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
-	return rpcResponse{
+	safeBytes := bicis.EscapeJSONDisplayControls(b)
+	resp := rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: string(b)}},
+			Content: []toolContent{{Type: "text", Text: string(safeBytes)}},
 			IsError: isError,
 		},
 	}
+	if !isError {
+		if len(safeBytes) > maxMCPResponseBytes {
+			return oversizedToolError(id)
+		}
+		if wire, merr := json.Marshal(resp); merr != nil || len(wire) > maxMCPResponseBytes {
+			return oversizedToolError(id)
+		}
+	}
+	return resp
+}
+
+func oversizedToolError(id json.RawMessage) rpcResponse {
+	return toolJSONResponse(id, map[string]any{
+		"error": map[string]any{
+			"code":    "response_too_large",
+			"message": fmt.Sprintf("tool response exceeded %d-byte safety limit (use limit/offset or narrower filters)", maxMCPResponseBytes),
+		},
+	}, true)
 }
 
 func mapDomainError(id json.RawMessage, err error) rpcResponse {
@@ -1427,12 +1690,12 @@ func handleToolCall(ctx context.Context, client *bicis.Client, id json.RawMessag
 			return invalidParamsError(id, err.Error())
 		}
 		var filter bicis.SystemFilter
-		if v, ok, err := decodeOptionalNonBlank(fields, "city"); err != nil {
+		if v, ok, err := decodeOptionalNonBlank(fields, "city", maxMCPQueryLen); err != nil {
 			return invalidParamsError(id, err.Error())
 		} else if ok {
 			filter.City = v
 		}
-		if v, ok, err := decodeOptionalNonBlank(fields, "region"); err != nil {
+		if v, ok, err := decodeOptionalNonBlank(fields, "region", maxMCPQueryLen); err != nil {
 			return invalidParamsError(id, err.Error())
 		} else if ok {
 			filter.Region = v
@@ -1462,12 +1725,12 @@ func handleToolCall(ctx context.Context, client *bicis.Client, id json.RawMessag
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		system, err := decodeRequiredNonBlank(fields, "system")
+		system, err := decodeRequiredNonBlank(fields, "system", maxMCPQueryLen)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
 		opts := bicis.StationsOptions{Sort: "name", Limit: defaultMCPStationsLimit}
-		if v, ok, err := decodeOptionalNonBlank(fields, "query"); err != nil {
+		if v, ok, err := decodeOptionalNonBlank(fields, "query", maxMCPQueryLen); err != nil {
 			return invalidParamsError(id, err.Error())
 		} else if ok {
 			opts.Query = v
@@ -1531,11 +1794,11 @@ func handleToolCall(ctx context.Context, client *bicis.Client, id json.RawMessag
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		system, err := decodeRequiredNonBlank(fields, "system")
+		system, err := decodeRequiredNonBlank(fields, "system", maxMCPQueryLen)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		stationID, err := decodeRequiredNonBlank(fields, "station_id")
+		stationID, err := decodeRequiredNonBlank(fields, "station_id", maxMCPStationIDLen)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1584,7 +1847,7 @@ func handleToolCall(ctx context.Context, client *bicis.Client, id json.RawMessag
 			}
 			opts.RadiusKm = v
 		}
-		if v, ok, err := decodeOptionalNonBlank(fields, "system"); err != nil {
+		if v, ok, err := decodeOptionalNonBlank(fields, "system", maxMCPQueryLen); err != nil {
 			return invalidParamsError(id, err.Error())
 		} else if ok {
 			opts.System = v
@@ -1624,7 +1887,7 @@ func handleToolCall(ctx context.Context, client *bicis.Client, id json.RawMessag
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		system, err := decodeRequiredNonBlank(fields, "system")
+		system, err := decodeRequiredNonBlank(fields, "system", maxMCPQueryLen)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}

@@ -11,27 +11,45 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	maxUpstreamJSONDepth = 32
-	maxStationsPerSystem = 20000
+	maxUpstreamJSONDepth   = 32
+	maxStationsPerSystem   = 20000
+	maxUpstreamStringBytes = 16384 // 16 KiB per JSON string token in GBFS discovery/station feeds
+	maxStationTextRunes    = 512
+	maxLocalizedEntries    = 64
+	maxVehicleTypeEntries  = 128
+	maxGBFSEpochSeconds    = 253402300799 // 9999-12-31T23:59:59Z (RFC 3339 four-digit year bound)
 )
 
 type jsonStackFrame struct {
 	kind      byte // '{' or '['
 	expectKey bool
+	elemCount int
 	seenKeys  map[string]struct{}
 }
 
-// validateUpstreamJSON performs a single-pass O(N) check enforcing max nesting depth
-// and rejecting duplicate keys at every object depth.
+// validateUpstreamJSON performs a single-pass O(N) check enforcing max nesting depth,
+// streaming array element caps, string token size caps, and duplicate-key rejection
+// at every object depth without reflecting raw untrusted keys in error messages.
 func validateUpstreamJSON(raw []byte, maxDepth int) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
 	var stack []jsonStackFrame
 	sawRoot := false
+
+	countArrayElem := func() error {
+		if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
+			stack[len(stack)-1].elemCount++
+			if stack[len(stack)-1].elemCount > maxStationsPerSystem {
+				return fmt.Errorf("JSON array exceeded %d-element safety limit", maxStationsPerSystem)
+			}
+		}
+		return nil
+	}
 
 	for {
 		tok, err := dec.Token()
@@ -48,6 +66,9 @@ func validateUpstreamJSON(raw []byte, maxDepth int) error {
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
+				if err := countArrayElem(); err != nil {
+					return err
+				}
 				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
@@ -58,6 +79,9 @@ func validateUpstreamJSON(raw []byte, maxDepth int) error {
 					seenKeys:  make(map[string]struct{}),
 				})
 			case '[':
+				if err := countArrayElem(); err != nil {
+					return err
+				}
 				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
@@ -80,41 +104,163 @@ func validateUpstreamJSON(raw []byte, maxDepth int) error {
 					stack[len(stack)-1].expectKey = true
 				}
 			default:
-				return fmt.Errorf("unexpected JSON delimiter %q", delim)
+				return errors.New("unexpected JSON delimiter")
 			}
 			continue
 		}
 
+		if s, ok := tok.(string); ok && len(s) > maxUpstreamStringBytes {
+			return fmt.Errorf("JSON string field exceeded %d-byte safety limit", maxUpstreamStringBytes)
+		}
+
 		sawRoot = true
-		if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+		if len(stack) > 0 {
 			top := &stack[len(stack)-1]
-			if top.expectKey {
-				key, ok := tok.(string)
-				if !ok {
-					return errors.New("expected string key")
+			if top.kind == '{' {
+				if top.expectKey {
+					key, ok := tok.(string)
+					if !ok {
+						return errors.New("expected string key")
+					}
+					if _, dup := top.seenKeys[key]; dup {
+						return errors.New("duplicate JSON object key")
+					}
+					top.seenKeys[key] = struct{}{}
+					top.expectKey = false
+				} else {
+					top.expectKey = true
 				}
-				if _, dup := top.seenKeys[key]; dup {
-					return fmt.Errorf("duplicate JSON key %q", key)
+			} else if top.kind == '[' {
+				if err := countArrayElem(); err != nil {
+					return err
 				}
-				top.seenKeys[key] = struct{}{}
-				top.expectKey = false
-			} else {
-				top.expectKey = true
 			}
 		}
 	}
 }
 
-type gbfsEnvelope struct {
-	LastUpdated json.RawMessage `json:"last_updated"`
-	TTL         json.RawMessage `json:"ttl"`
-	Version     string          `json:"version"`
-	Data        json.RawMessage `json:"data"`
+func decodeExactObject(raw []byte) (map[string]json.RawMessage, error) {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
 }
 
-type gbfsFeedEntry struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
+func countCaseVariantAliases(fields map[string]json.RawMessage, known map[string]struct{}) int {
+	hits := 0
+	for k := range fields {
+		if _, exact := known[k]; exact {
+			continue
+		}
+		if _, folded := known[strings.ToLower(k)]; folded {
+			hits++
+		}
+	}
+	return hits
+}
+
+var (
+	knownEnvelopeKeys = map[string]struct{}{
+		"last_updated": {},
+		"ttl":          {},
+		"version":      {},
+		"data":         {},
+	}
+	knownDataStationsKeys = map[string]struct{}{
+		"stations": {},
+	}
+	knownFeedEntryKeys = map[string]struct{}{
+		"name": {},
+		"url":  {},
+	}
+	knownStationInfoKeys = map[string]struct{}{
+		"station_id":          {},
+		"name":                {},
+		"short_name":          {},
+		"address":             {},
+		"cross_street":        {},
+		"post_code":           {},
+		"lat":                 {},
+		"lon":                 {},
+		"capacity":            {},
+		"is_virtual_station":  {},
+		"is_charging_station": {},
+	}
+	knownStationStatusKeys = map[string]struct{}{
+		"station_id":              {},
+		"num_bikes_available":     {},
+		"num_vehicles_available":  {},
+		"num_bikes_disabled":      {},
+		"num_vehicles_disabled":   {},
+		"num_docks_available":     {},
+		"num_docks_disabled":      {},
+		"is_installed":            {},
+		"is_renting":              {},
+		"is_returning":            {},
+		"last_reported":           {},
+		"vehicle_types_available": {},
+	}
+)
+
+type parsedEnvelope struct {
+	Version     string
+	TTL         *int
+	LastUpdated string
+	Data        json.RawMessage
+	Warnings    []string
+}
+
+func decodeGBFSEnvelope(body []byte, label string) (*parsedEnvelope, error) {
+	fields, err := decodeExactObject(body)
+	if err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS %s must be a JSON object", label)}
+	}
+	var warnings []string
+	if n := countCaseVariantAliases(fields, knownEnvelopeKeys); n > 0 {
+		warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant envelope key(s) in %s", n, label))
+	}
+
+	var ver string
+	if rawVer, ok := fields["version"]; ok && isPresentNonNull(rawVer) {
+		if err := json.Unmarshal(rawVer, &ver); err != nil {
+			return nil, &UpstreamError{Message: fmt.Sprintf("GBFS %s contained non-string version field", label)}
+		}
+		ver = strings.TrimSpace(ver)
+		if ver != "" && !isSupportedGBFSVersion(ver) {
+			return nil, &UpstreamError{Message: fmt.Sprintf("GBFS %s declared unsupported version %q", label, ver)}
+		}
+	}
+
+	ttl, ttlMalformed := parseOptionalNonNegInt(fields["ttl"])
+	if ttlMalformed {
+		warnings = append(warnings, fmt.Sprintf("omitted malformed ttl in %s envelope", label))
+	}
+	lastUpd, updMalformed := parseGBFSTimestamp(fields["last_updated"])
+	if updMalformed {
+		warnings = append(warnings, fmt.Sprintf("omitted malformed last_updated timestamp in %s envelope", label))
+	}
+
+	dataRaw := trimJSONWhitespace(fields["data"])
+	if len(dataRaw) == 0 || dataRaw[0] != '{' {
+		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing 'data' object", label)}
+	}
+
+	return &parsedEnvelope{
+		Version:     ver,
+		TTL:         ttl,
+		LastUpdated: lastUpd,
+		Data:        dataRaw,
+		Warnings:    warnings,
+	}, nil
+}
+
+func isSupportedGBFSVersion(ver string) bool {
+	return ver == "2.3" || ver == "3.0"
 }
 
 type parsedDiscovery struct {
@@ -122,6 +268,7 @@ type parsedDiscovery struct {
 	TTL         *int
 	LastUpdated string
 	Feeds       map[string]string
+	Warnings    []string
 }
 
 // decodeDiscovery parses a GBFS auto-discovery `gbfs.json` document supporting both:
@@ -131,27 +278,19 @@ func decodeDiscovery(body []byte) (*parsedDiscovery, error) {
 	if err := validateUpstreamJSON(body, maxUpstreamJSONDepth); err != nil {
 		return nil, &UpstreamError{Message: "GBFS discovery document is invalid JSON: " + err.Error()}
 	}
-	if len(body) == 0 || body[0] != '{' {
-		return nil, &UpstreamError{Message: "GBFS discovery document must be a JSON object"}
+	env, err := decodeGBFSEnvelope(body, "discovery")
+	if err != nil {
+		return nil, err
 	}
-	var env gbfsEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, &UpstreamError{Message: "failed to decode GBFS discovery envelope"}
-	}
-	dataTrim := trimJSONWhitespace(env.Data)
-	if len(dataTrim) == 0 || dataTrim[0] != '{' {
-		return nil, &UpstreamError{Message: "GBFS discovery document missing 'data' object"}
-	}
-
-	var dataObj map[string]json.RawMessage
-	if err := json.Unmarshal(dataTrim, &dataObj); err != nil {
+	dataObj, err := decodeExactObject(env.Data)
+	if err != nil {
 		return nil, &UpstreamError{Message: "GBFS discovery 'data' is not a valid JSON object"}
 	}
 
-	var feedList []gbfsFeedEntry
-	if rawFeeds, ok := dataObj["feeds"]; ok {
-		// GBFS v3.0 shape: data.feeds[]
-		if err := json.Unmarshal(rawFeeds, &feedList); err != nil {
+	var rawFeedArray json.RawMessage
+	if rf, ok := dataObj["feeds"]; ok {
+		rawFeedArray = trimJSONWhitespace(rf)
+		if len(rawFeedArray) == 0 || rawFeedArray[0] != '[' {
 			return nil, &UpstreamError{Message: "GBFS v3.0 discovery 'data.feeds' is not a valid array"}
 		}
 	} else {
@@ -180,61 +319,130 @@ func decodeDiscovery(body []byte) (*parsedDiscovery, error) {
 			}
 		}
 
-		found := false
 		for _, lang := range ordered {
-			rawLang := trimJSONWhitespace(dataObj[lang])
-			if len(rawLang) == 0 || rawLang[0] != '{' {
+			langFields, err := decodeExactObject(dataObj[lang])
+			if err != nil {
 				continue
 			}
-			var langObj struct {
-				Feeds []gbfsFeedEntry `json:"feeds"`
-			}
-			if err := json.Unmarshal(rawLang, &langObj); err == nil && len(langObj.Feeds) > 0 {
-				feedList = langObj.Feeds
-				found = true
+			rf := trimJSONWhitespace(langFields["feeds"])
+			if len(rf) > 0 && rf[0] == '[' {
+				rawFeedArray = rf
 				break
 			}
 		}
-		if !found {
+		if len(rawFeedArray) == 0 {
 			return nil, &UpstreamError{Message: "GBFS discovery document contains no feeds array"}
 		}
 	}
 
-	feeds := make(map[string]string, len(feedList))
-	for _, f := range feedList {
-		name := strings.TrimSpace(f.Name)
-		u := strings.TrimSpace(f.URL)
-		if name == "" || u == "" {
-			continue
-		}
-		if _, exists := feeds[name]; !exists {
-			feeds[name] = u
-		}
+	var rawFeedElems []json.RawMessage
+	if err := json.Unmarshal(rawFeedArray, &rawFeedElems); err != nil {
+		return nil, &UpstreamError{Message: "GBFS discovery feeds is not a valid JSON array"}
 	}
 
-	ttl, _ := parseOptionalNonNegInt(env.TTL)
-	lastUpd, _ := parseGBFSTimestamp(env.LastUpdated)
+	feeds := make(map[string]string, len(rawFeedElems))
+	conflictingSelected := make(map[string]bool)
+	caseAliasCount := 0
+
+	for _, elem := range rawFeedElems {
+		fFields, err := decodeExactObject(elem)
+		if err != nil {
+			continue
+		}
+		caseAliasCount += countCaseVariantAliases(fFields, knownFeedEntryKeys)
+		name, okName := parseRequiredPlainString(fFields["name"])
+		u, okURL := parseRequiredPlainString(fFields["url"])
+		if !okName || !okURL {
+			continue
+		}
+		if prev, exists := feeds[name]; exists {
+			if prev != u && (name == "station_information" || name == "station_status") {
+				conflictingSelected[name] = true
+			}
+			continue
+		}
+		feeds[name] = u
+	}
+
+	if len(conflictingSelected) > 0 {
+		names := make([]string, 0, len(conflictingSelected))
+		for k := range conflictingSelected {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS discovery contained conflicting duplicate definitions for %s", strings.Join(names, ", "))}
+	}
+
+	warnings := append([]string(nil), env.Warnings...)
+	if caseAliasCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant feed key(s) in discovery", caseAliasCount))
+	}
 
 	return &parsedDiscovery{
-		Version:     strings.TrimSpace(env.Version),
-		TTL:         ttl,
-		LastUpdated: lastUpd,
+		Version:     env.Version,
+		TTL:         env.TTL,
+		LastUpdated: env.LastUpdated,
 		Feeds:       feeds,
+		Warnings:    warnings,
 	}, nil
 }
 
+func streamDecodeStationsArray(dataRaw json.RawMessage, label string, onElem func(rawElem json.RawMessage) error) (int, error) {
+	dataFields, err := decodeExactObject(dataRaw)
+	if err != nil {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing valid 'data' object", label)}
+	}
+	rawStations, ok := dataFields["stations"]
+	if !ok {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing 'data.stations' array", label)}
+	}
+	trimmed := trimJSONWhitespace(rawStations)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing valid 'data.stations' array", label)}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing valid 'data.stations' array", label)}
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s missing valid 'data.stations' array", label)}
+	}
+
+	count := 0
+	for dec.More() {
+		count++
+		if count > maxStationsPerSystem {
+			return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s exceeded %d-station safety limit", label, maxStationsPerSystem)}
+		}
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s contained malformed station entry", label)}
+		}
+		if err := onElem(elem); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, &UpstreamError{Message: fmt.Sprintf("GBFS %s had unterminated stations array", label)}
+	}
+	return count, nil
+}
+
 type parsedStationInfo struct {
-	StationID   string
-	ShortName   string
-	Name        string
-	Address     string
-	CrossStreet string
-	PostCode    string
-	Lat         *float64
-	Lon         *float64
-	Capacity    *int
-	IsVirtual   *bool
-	IsCharging  *bool
+	StationID    string
+	ShortName    string
+	Name         string
+	Address      string
+	CrossStreet  string
+	PostCode     string
+	Lat          *float64
+	Lon          *float64
+	CoordsStatus string
+	Capacity     *int
+	IsVirtual    *bool
+	IsCharging   *bool
 }
 
 type parsedStationInfoFeed struct {
@@ -245,121 +453,169 @@ type parsedStationInfoFeed struct {
 	Warnings    []string
 }
 
-type rawStationInfoItem struct {
-	StationID   json.RawMessage `json:"station_id"`
-	Name        json.RawMessage `json:"name"`
-	ShortName   json.RawMessage `json:"short_name"`
-	Address     json.RawMessage `json:"address"`
-	CrossStreet json.RawMessage `json:"cross_street"`
-	PostCode    json.RawMessage `json:"post_code"`
-	Lat         json.RawMessage `json:"lat"`
-	Lon         json.RawMessage `json:"lon"`
-	Capacity    json.RawMessage `json:"capacity"`
-	IsVirtual   json.RawMessage `json:"is_virtual_station"`
-	IsCharging  json.RawMessage `json:"is_charging_station"`
-}
-
 func decodeStationInformation(body []byte) (*parsedStationInfoFeed, error) {
 	if err := validateUpstreamJSON(body, maxUpstreamJSONDepth); err != nil {
 		return nil, &UpstreamError{Message: "GBFS station_information is invalid JSON: " + err.Error()}
 	}
-	if len(body) == 0 || body[0] != '{' {
-		return nil, &UpstreamError{Message: "GBFS station_information must be a JSON object"}
-	}
-	var env gbfsEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, &UpstreamError{Message: "failed to decode GBFS station_information envelope"}
-	}
-	var data struct {
-		Stations []json.RawMessage `json:"stations"`
-	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, &UpstreamError{Message: "GBFS station_information missing valid 'data.stations' array"}
-	}
-	if data.Stations == nil {
-		return nil, &UpstreamError{Message: "GBFS station_information missing 'data.stations' array"}
-	}
-	if len(data.Stations) > maxStationsPerSystem {
-		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS station_information exceeded %d-station safety limit", maxStationsPerSystem)}
+	env, err := decodeGBFSEnvelope(body, "station_information")
+	if err != nil {
+		return nil, err
 	}
 
-	out := make([]parsedStationInfo, 0, len(data.Stations))
-	var warnings []string
+	warnings := append([]string(nil), env.Warnings...)
+	if dataFields, derr := decodeExactObject(env.Data); derr == nil {
+		if n := countCaseVariantAliases(dataFields, knownDataStationsKeys); n > 0 {
+			warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant data key(s) in station_information", n))
+		}
+	}
+
+	var rawParsed []parsedStationInfo
+	idCounts := make(map[string]int)
 	skippedMalformed := 0
 	badCoords := 0
+	placeholderCoords := 0
+	incompleteCoords := 0
+	malformedOptional := 0
+	caseAliasCount := 0
 
-	for _, rawElem := range data.Stations {
-		trimmed := trimJSONWhitespace(rawElem)
-		if len(trimmed) == 0 || trimmed[0] != '{' {
+	totalElements, err := streamDecodeStationsArray(env.Data, "station_information", func(rawElem json.RawMessage) error {
+		fields, ferr := decodeExactObject(rawElem)
+		if ferr != nil {
 			skippedMalformed++
-			continue
+			return nil
 		}
-		var item rawStationInfoItem
-		if err := json.Unmarshal(trimmed, &item); err != nil {
-			skippedMalformed++
-			continue
-		}
-		sid, ok := parseRequiredStringField(item.StationID)
+		caseAliasCount += countCaseVariantAliases(fields, knownStationInfoKeys)
+		sid, ok := parseStationIDField(fields["station_id"])
 		if !ok {
 			skippedMalformed++
-			continue
+			return nil
 		}
-		name := parseLocalizedText(item.Name)
-		shortName := parseLocalizedText(item.ShortName)
-		addr := parseLocalizedText(item.Address)
-		cross := parseLocalizedText(item.CrossStreet)
-		post := parseLocalizedText(item.PostCode)
 
-		lat, latValid, latPresent := parseOptionalFloat(item.Lat)
-		lon, lonValid, lonPresent := parseOptionalFloat(item.Lon)
+		name, mName := parseLocalizedText(fields["name"])
+		shortName, mShort := parseLocalizedText(fields["short_name"])
+		addr, mAddr := parseLocalizedText(fields["address"])
+		cross, mCross := parseLocalizedText(fields["cross_street"])
+		post, mPost := parseLocalizedText(fields["post_code"])
+		if mName || mShort || mAddr || mCross || mPost {
+			malformedOptional++
+		}
+
+		lat, latValid, latPresent := parseOptionalFloat(fields["lat"])
+		lon, lonValid, lonPresent := parseOptionalFloat(fields["lon"])
+		coordsStatus := ""
 		if (latPresent && !latValid) || (lonPresent && !lonValid) {
 			badCoords++
+			coordsStatus = "invalid"
+			lat, lon = nil, nil
+		} else if latPresent != lonPresent {
+			// Check if the single present component is also out of WGS84 range!
+			if (lat != nil && (*lat < -90 || *lat > 90)) || (lon != nil && (*lon < -180 || *lon > 180)) {
+				badCoords++
+				coordsStatus = "invalid"
+			} else {
+				incompleteCoords++
+				coordsStatus = "incomplete"
+			}
 			lat, lon = nil, nil
 		} else if lat != nil && lon != nil {
 			if *lat < -90 || *lat > 90 || *lon < -180 || *lon > 180 {
 				badCoords++
+				coordsStatus = "invalid"
 				lat, lon = nil, nil
+			} else if *lat == 0 && *lon == 0 {
+				placeholderCoords++
+				coordsStatus = "placeholder_zero"
+				lat, lon = nil, nil
+			} else if !isStationCoordInSpain(*lat, *lon) {
+				coordsStatus = "outside_spain"
 			}
 		}
 
-		capVal, _ := parseOptionalNonNegInt(item.Capacity)
-		isVirt, _ := parseOptionalGBFSBool(item.IsVirtual)
-		isChrg, _ := parseOptionalGBFSBool(item.IsCharging)
+		capVal, capMalformed := parseOptionalNonNegInt(fields["capacity"])
+		isVirt, virtMalformed := parseOptionalGBFSBool(fields["is_virtual_station"])
+		isChrg, chrgMalformed := parseOptionalGBFSBool(fields["is_charging_station"])
+		if capMalformed || virtMalformed || chrgMalformed {
+			malformedOptional++
+		}
 
-		out = append(out, parsedStationInfo{
-			StationID:   sid,
-			ShortName:   shortName,
-			Name:        name,
-			Address:     addr,
-			CrossStreet: cross,
-			PostCode:    post,
-			Lat:         lat,
-			Lon:         lon,
-			Capacity:    capVal,
-			IsVirtual:   isVirt,
-			IsCharging:  isChrg,
+		idCounts[sid]++
+		rawParsed = append(rawParsed, parsedStationInfo{
+			StationID:    sid,
+			ShortName:    nameOrTrim(shortName),
+			Name:         nameOrTrim(name),
+			Address:      nameOrTrim(addr),
+			CrossStreet:  nameOrTrim(cross),
+			PostCode:     nameOrTrim(post),
+			Lat:          lat,
+			Lon:          lon,
+			CoordsStatus: coordsStatus,
+			Capacity:     capVal,
+			IsVirtual:    isVirt,
+			IsCharging:   isChrg,
 		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if len(data.Stations) > 0 && len(out) == 0 {
+	duplicateIDs := 0
+	out := make([]parsedStationInfo, 0, len(rawParsed))
+	seenDupID := make(map[string]bool)
+	for _, st := range rawParsed {
+		if idCounts[st.StationID] > 1 {
+			if !seenDupID[st.StationID] {
+				seenDupID[st.StationID] = true
+				duplicateIDs++
+			}
+			continue
+		}
+		out = append(out, st)
+	}
+
+	if totalElements > 0 && len(out) == 0 {
+		if duplicateIDs > 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("GBFS station_information contained only duplicate or colliding station_id records (%d unique colliding ID(s))", duplicateIDs)}
+		}
 		return nil, &UpstreamError{Message: "GBFS station_information contained no usable station records"}
 	}
+	if duplicateIDs > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d duplicate or whitespace-colliding station_id(s) in station_information", duplicateIDs))
+	}
 	if skippedMalformed > 0 {
-		warnings = append(warnings, fmt.Sprintf("skipped %d malformed station_information record(s) missing valid station_id", skippedMalformed))
+		warnings = append(warnings, fmt.Sprintf("skipped %d malformed station_information record(s) with invalid or non-round-trippable station_id", skippedMalformed))
 	}
 	if badCoords > 0 {
 		warnings = append(warnings, fmt.Sprintf("omitted invalid coordinates on %d station_information record(s)", badCoords))
 	}
+	if placeholderCoords > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted placeholder (0, 0) coordinates on %d station_information record(s)", placeholderCoords))
+	}
+	if incompleteCoords > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted incomplete coordinate pair(s) on %d station_information record(s)", incompleteCoords))
+	}
+	if malformedOptional > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted malformed optional metadata field(s) on %d station_information record(s)", malformedOptional))
+	}
+	if caseAliasCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant field(s) in station_information", caseAliasCount))
+	}
 
-	ttl, _ := parseOptionalNonNegInt(env.TTL)
-	lastUpd, _ := parseGBFSTimestamp(env.LastUpdated)
 	return &parsedStationInfoFeed{
-		Version:     strings.TrimSpace(env.Version),
-		TTL:         ttl,
-		LastUpdated: lastUpd,
+		Version:     env.Version,
+		TTL:         env.TTL,
+		LastUpdated: env.LastUpdated,
 		Stations:    out,
 		Warnings:    warnings,
 	}, nil
+}
+
+func nameOrTrim(s string) string {
+	if utf8.RuneCountInString(s) > maxStationTextRunes {
+		r := []rune(s)
+		return string(r[:maxStationTextRunes])
+	}
+	return s
 }
 
 type parsedStationStatus struct {
@@ -373,6 +629,7 @@ type parsedStationStatus struct {
 	IsReturning           *bool
 	LastReported          string
 	VehicleTypesAvailable []VehicleTypeCount
+	VehicleTypesMismatch  bool
 }
 
 type parsedStationStatusFeed struct {
@@ -383,105 +640,129 @@ type parsedStationStatusFeed struct {
 	Warnings    []string
 }
 
-type rawStationStatusItem struct {
-	StationID             json.RawMessage `json:"station_id"`
-	NumBikesAvailable     json.RawMessage `json:"num_bikes_available"`
-	NumVehiclesAvailable  json.RawMessage `json:"num_vehicles_available"`
-	NumBikesDisabled      json.RawMessage `json:"num_bikes_disabled"`
-	NumVehiclesDisabled   json.RawMessage `json:"num_vehicles_disabled"`
-	NumDocksAvailable     json.RawMessage `json:"num_docks_available"`
-	NumDocksDisabled      json.RawMessage `json:"num_docks_disabled"`
-	IsInstalled           json.RawMessage `json:"is_installed"`
-	IsRenting             json.RawMessage `json:"is_renting"`
-	IsReturning           json.RawMessage `json:"is_returning"`
-	LastReported          json.RawMessage `json:"last_reported"`
-	VehicleTypesAvailable json.RawMessage `json:"vehicle_types_available"`
-}
-
-func decodeStationStatus(body []byte) (*parsedStationStatusFeed, error) {
+func decodeStationStatus(body []byte, fallbackVersion string) (*parsedStationStatusFeed, error) {
 	if err := validateUpstreamJSON(body, maxUpstreamJSONDepth); err != nil {
 		return nil, &UpstreamError{Message: "GBFS station_status is invalid JSON: " + err.Error()}
 	}
-	if len(body) == 0 || body[0] != '{' {
-		return nil, &UpstreamError{Message: "GBFS station_status must be a JSON object"}
-	}
-	var env gbfsEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, &UpstreamError{Message: "failed to decode GBFS station_status envelope"}
-	}
-	var data struct {
-		Stations []json.RawMessage `json:"stations"`
-	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, &UpstreamError{Message: "GBFS station_status missing valid 'data.stations' array"}
-	}
-	if data.Stations == nil {
-		return nil, &UpstreamError{Message: "GBFS station_status missing 'data.stations' array"}
-	}
-	if len(data.Stations) > maxStationsPerSystem {
-		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS station_status exceeded %d-station safety limit", maxStationsPerSystem)}
+	env, err := decodeGBFSEnvelope(body, "station_status")
+	if err != nil {
+		return nil, err
 	}
 
-	byID := make(map[string]parsedStationStatus, len(data.Stations))
-	var warnings []string
+	effectiveVer := env.Version
+	if effectiveVer == "" {
+		effectiveVer = strings.TrimSpace(fallbackVersion)
+	}
+	isV3 := strings.HasPrefix(effectiveVer, "3.")
+
+	warnings := append([]string(nil), env.Warnings...)
+	if dataFields, derr := decodeExactObject(env.Data); derr == nil {
+		if n := countCaseVariantAliases(dataFields, knownDataStationsKeys); n > 0 {
+			warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant data key(s) in station_status", n))
+		}
+	}
+
+	byID := make(map[string]parsedStationStatus)
+	duplicateIDs := make(map[string]bool)
 	skippedMalformed := 0
 	malformedCounts := 0
+	malformedOptional := 0
+	aliasDisagreements := 0
+	legacyAliasFallback := 0
+	vehicleTypeMismatches := 0
+	malformedVehicleTypes := 0
+	caseAliasCount := 0
 
-	for _, rawElem := range data.Stations {
-		trimmed := trimJSONWhitespace(rawElem)
-		if len(trimmed) == 0 || trimmed[0] != '{' {
+	totalElements, err := streamDecodeStationsArray(env.Data, "station_status", func(rawElem json.RawMessage) error {
+		fields, ferr := decodeExactObject(rawElem)
+		if ferr != nil {
 			skippedMalformed++
-			continue
+			return nil
 		}
-		var item rawStationStatusItem
-		if err := json.Unmarshal(trimmed, &item); err != nil {
-			skippedMalformed++
-			continue
-		}
-		sid, ok := parseRequiredStringField(item.StationID)
+		caseAliasCount += countCaseVariantAliases(fields, knownStationStatusKeys)
+		sid, ok := parseStationIDField(fields["station_id"])
 		if !ok {
 			skippedMalformed++
-			continue
+			return nil
 		}
 
-		// GBFS v3.0 uses num_vehicles_available; v2.3 uses num_bikes_available.
-		// Never fabricate 0 when absent or null.
-		var bikesAvail *int
-		var bikesErr bool
-		if isPresentNonNull(item.NumVehiclesAvailable) {
-			bikesAvail, bikesErr = parseOptionalNonNegInt(item.NumVehiclesAvailable)
-		} else if isPresentNonNull(item.NumBikesAvailable) {
-			bikesAvail, bikesErr = parseOptionalNonNegInt(item.NumBikesAvailable)
+		// Detect duplicate or whitespace-colliding station_id before insertion.
+		if _, exists := byID[sid]; exists || duplicateIDs[sid] {
+			delete(byID, sid)
+			duplicateIDs[sid] = true
+			return nil
 		}
+
+		bikesAvail, bikesErr, bikesConflict, bikesAliasUsed := selectVersionedCountField(
+			fields,
+			isV3,
+			"num_vehicles_available",
+			"num_bikes_available",
+		)
 		if bikesErr {
 			malformedCounts++
 		}
-
-		var bikesDis *int
-		var bikesDisErr bool
-		if isPresentNonNull(item.NumVehiclesDisabled) {
-			bikesDis, bikesDisErr = parseOptionalNonNegInt(item.NumVehiclesDisabled)
-		} else if isPresentNonNull(item.NumBikesDisabled) {
-			bikesDis, bikesDisErr = parseOptionalNonNegInt(item.NumBikesDisabled)
+		if bikesConflict {
+			aliasDisagreements++
 		}
+		if bikesAliasUsed {
+			legacyAliasFallback++
+		}
+
+		bikesDis, bikesDisErr, bikesDisConflict, bikesDisAliasUsed := selectVersionedCountField(
+			fields,
+			isV3,
+			"num_vehicles_disabled",
+			"num_bikes_disabled",
+		)
 		if bikesDisErr {
 			malformedCounts++
 		}
+		if bikesDisConflict {
+			aliasDisagreements++
+		}
+		if bikesDisAliasUsed {
+			legacyAliasFallback++
+		}
 
-		docksAvail, docksErr := parseOptionalNonNegInt(item.NumDocksAvailable)
+		docksAvail, docksErr := parseOptionalNonNegInt(fields["num_docks_available"])
 		if docksErr {
 			malformedCounts++
 		}
-		docksDis, docksDisErr := parseOptionalNonNegInt(item.NumDocksDisabled)
+		docksDis, docksDisErr := parseOptionalNonNegInt(fields["num_docks_disabled"])
 		if docksDisErr {
 			malformedCounts++
 		}
 
-		isInst, _ := parseOptionalGBFSBool(item.IsInstalled)
-		isRent, _ := parseOptionalGBFSBool(item.IsRenting)
-		isRet, _ := parseOptionalGBFSBool(item.IsReturning)
-		lastRep, _ := parseGBFSTimestamp(item.LastReported)
-		vTypes := parseVehicleTypesAvailable(item.VehicleTypesAvailable)
+		isInst, mInst := parseOptionalGBFSBool(fields["is_installed"])
+		isRent, mRent := parseOptionalGBFSBool(fields["is_renting"])
+		isRet, mRet := parseOptionalGBFSBool(fields["is_returning"])
+		lastRep, mRep := parseGBFSTimestamp(fields["last_reported"])
+		if mInst || mRent || mRet || mRep {
+			malformedOptional++
+		}
+
+		vTypes, vTypesComplete, vTypesMalformed := parseVehicleTypesAvailable(fields["vehicle_types_available"])
+		if vTypesMalformed {
+			malformedVehicleTypes++
+		}
+		vMismatch := false
+		if vTypesComplete && len(vTypes) > 0 && bikesAvail != nil {
+			sum := 0
+			overflowed := false
+			for _, vt := range vTypes {
+				next, okAdd := checkedAddNonNeg(sum, vt.Count)
+				if !okAdd {
+					overflowed = true
+					break
+				}
+				sum = next
+			}
+			if overflowed || sum != *bikesAvail {
+				vMismatch = true
+				vehicleTypeMismatches++
+			}
+		}
 
 		byID[sid] = parsedStationStatus{
 			StationID:             sid,
@@ -494,33 +775,108 @@ func decodeStationStatus(body []byte) (*parsedStationStatusFeed, error) {
 			IsReturning:           isRet,
 			LastReported:          lastRep,
 			VehicleTypesAvailable: vTypes,
+			VehicleTypesMismatch:  vMismatch,
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if len(data.Stations) > 0 && len(byID) == 0 {
+	if totalElements > 0 && len(byID) == 0 {
+		if len(duplicateIDs) > 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("GBFS station_status contained only duplicate or colliding station_id records (%d unique colliding ID(s))", len(duplicateIDs))}
+		}
 		return nil, &UpstreamError{Message: "GBFS station_status contained no usable station records"}
 	}
+	if len(duplicateIDs) > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d duplicate or whitespace-colliding station_id(s) in station_status", len(duplicateIDs)))
+	}
 	if skippedMalformed > 0 {
-		warnings = append(warnings, fmt.Sprintf("skipped %d malformed station_status record(s) missing valid station_id", skippedMalformed))
+		warnings = append(warnings, fmt.Sprintf("skipped %d malformed station_status record(s) with invalid or non-round-trippable station_id", skippedMalformed))
 	}
 	if malformedCounts > 0 {
 		warnings = append(warnings, fmt.Sprintf("omitted %d unparseable availability count field(s) in station_status", malformedCounts))
 	}
+	if malformedOptional > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted malformed optional status flag or timestamp field(s) on %d station_status record(s)", malformedOptional))
+	}
+	if aliasDisagreements > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d station_status record(s) had conflicting v2.3/v3.0 vehicle count aliases (used version-canonical field)", aliasDisagreements))
+	}
+	if legacyAliasFallback > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d station_status record(s) omitted the version-canonical vehicle count field and used its cross-version alias", legacyAliasFallback))
+	}
+	if vehicleTypeMismatches > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d station_status record(s) had vehicle_types_available total disagreeing with reported bikes_available", vehicleTypeMismatches))
+	}
+	if malformedVehicleTypes > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted malformed vehicle_types_available entry/entries on %d station_status record(s)", malformedVehicleTypes))
+	}
+	if caseAliasCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("ignored %d non-canonical case-variant field(s) in station_status", caseAliasCount))
+	}
 
-	ttl, _ := parseOptionalNonNegInt(env.TTL)
-	lastUpd, _ := parseGBFSTimestamp(env.LastUpdated)
 	return &parsedStationStatusFeed{
-		Version:     strings.TrimSpace(env.Version),
-		TTL:         ttl,
-		LastUpdated: lastUpd,
+		Version:     env.Version,
+		TTL:         env.TTL,
+		LastUpdated: env.LastUpdated,
 		ByID:        byID,
 		Warnings:    warnings,
 	}, nil
 }
 
+// selectVersionedCountField picks the canonical count field based on GBFS version (v3 vs v2),
+// distinguishes absent from explicit null (never falling back to an alias when the canonical
+// key is explicitly present as null), and flags disagreeing aliases.
+func selectVersionedCountField(fields map[string]json.RawMessage, isV3 bool, v3Key, v2Key string) (val *int, malformed bool, conflict bool, aliasFallback bool) {
+	canonKey, aliasKey := v2Key, v3Key
+	if isV3 {
+		canonKey, aliasKey = v3Key, v2Key
+	}
+
+	canonRaw, hasCanon := fields[canonKey]
+	aliasRaw, hasAlias := fields[aliasKey]
+
+	if hasCanon {
+		val, malformed = parseOptionalNonNegInt(canonRaw)
+		if hasAlias {
+			aliasVal, aliasMalformed := parseOptionalNonNegInt(aliasRaw)
+			if aliasMalformed || !equalOptionalInt(val, aliasVal) {
+				conflict = true
+			}
+		}
+		return val, malformed, conflict, false
+	}
+
+	if hasAlias {
+		val, malformed = parseOptionalNonNegInt(aliasRaw)
+		return val, malformed, false, true
+	}
+
+	return nil, false, false, false
+}
+
+func equalOptionalInt(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func checkedAddNonNeg(a, b int) (int, bool) {
+	if a < 0 || b < 0 || a > math.MaxInt-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // mergeStations joins station_information and station_status by station_id while preserving
-// missing availability counts as nil and warning honestly about unmatched rows.
-func mergeStations(sys SystemInfo, info *parsedStationInfoFeed, status *parsedStationStatusFeed) ([]Station, []string) {
+// missing availability counts as nil and warning honestly about unmatched rows in both directions.
+func mergeStations(sys SystemInfo, info *parsedStationInfoFeed, status *parsedStationStatusFeed) ([]Station, map[string]bool, []string) {
 	warnings := make([]string, 0, len(info.Warnings)+len(status.Warnings)+2)
 	warnings = append(warnings, info.Warnings...)
 	warnings = append(warnings, status.Warnings...)
@@ -530,26 +886,24 @@ func mergeStations(sys SystemInfo, info *parsedStationInfoFeed, status *parsedSt
 	missingStatus := 0
 
 	for _, si := range info.Stations {
-		if seenInfo[si.StationID] {
-			continue
-		}
 		seenInfo[si.StationID] = true
 
 		st := Station{
-			SystemID:    sys.ID,
-			SystemName:  sys.Name,
-			City:        sys.City,
-			StationID:   si.StationID,
-			ShortName:   si.ShortName,
-			Name:        si.Name,
-			Address:     si.Address,
-			CrossStreet: si.CrossStreet,
-			PostCode:    si.PostCode,
-			Lat:         si.Lat,
-			Lon:         si.Lon,
-			Capacity:    si.Capacity,
-			IsVirtual:   si.IsVirtual,
-			IsCharging:  si.IsCharging,
+			SystemID:     sys.ID,
+			SystemName:   sys.Name,
+			City:         sys.City,
+			StationID:    si.StationID,
+			ShortName:    si.ShortName,
+			Name:         si.Name,
+			Address:      si.Address,
+			CrossStreet:  si.CrossStreet,
+			PostCode:     si.PostCode,
+			Lat:          si.Lat,
+			Lon:          si.Lon,
+			CoordsStatus: si.CoordsStatus,
+			Capacity:     si.Capacity,
+			IsVirtual:    si.IsVirtual,
+			IsCharging:   si.IsCharging,
 		}
 		if ss, ok := status.ByID[si.StationID]; ok {
 			st.HasStatus = true
@@ -562,16 +916,27 @@ func mergeStations(sys SystemInfo, info *parsedStationInfoFeed, status *parsedSt
 			st.IsReturning = ss.IsReturning
 			st.LastReported = ss.LastReported
 			st.VehicleTypesAvailable = ss.VehicleTypesAvailable
+			st.VehicleTypesMismatch = ss.VehicleTypesMismatch
 		} else {
 			missingStatus++
 		}
 		merged = append(merged, st)
 	}
 
+	orphanStatus := make(map[string]bool)
+	for sid := range status.ByID {
+		if !seenInfo[sid] {
+			orphanStatus[sid] = true
+		}
+	}
+
 	if missingStatus > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d station(s) in station_information had no matching station_status entry", missingStatus))
 	}
-	return merged, warnings
+	if len(orphanStatus) > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d station_status entry/entries had no matching station_information record", len(orphanStatus)))
+	}
+	return merged, orphanStatus, warnings
 }
 
 func sortStations(stations []Station, sortKey string) {
@@ -623,7 +988,7 @@ func isPresentNonNull(raw json.RawMessage) bool {
 	return len(t) > 0 && !bytes.Equal(t, []byte("null"))
 }
 
-func parseRequiredStringField(raw json.RawMessage) (string, bool) {
+func parseRequiredPlainString(raw json.RawMessage) (string, bool) {
 	t := trimJSONWhitespace(raw)
 	if len(t) == 0 || t[0] != '"' {
 		return "", false
@@ -636,49 +1001,91 @@ func parseRequiredStringField(raw json.RawMessage) (string, bool) {
 	return s, s != ""
 }
 
+// parseStationIDField enforces that every admitted upstream station_id is non-blank,
+// valid UTF-8 without control characters, and <= maxStationIDLen runes so displayed IDs
+// are always round-trippable through `bicis status` / `bicis_station_status`.
+func parseStationIDField(raw json.RawMessage) (string, bool) {
+	s, ok := parseRequiredPlainString(raw)
+	if !ok {
+		return "", false
+	}
+	if HasInvalidInputText(s) || utf8.RuneCountInString(s) > maxStationIDLen {
+		return "", false
+	}
+	return s, true
+}
+
 // parseLocalizedText handles BOTH GBFS v2.3 plain string fields AND GBFS v3.0
-// localized string arrays: [{"text":"...","language":"es"}, ...].
-// Language preference order: es, en, ca, eu, gl, then first non-empty text.
-func parseLocalizedText(raw json.RawMessage) string {
+// localized string arrays: [{"text":"...","language":"es"}, ...], using exact-key decoding
+// and salvaging valid translations even if a sibling entry is malformed.
+// Returns (selectedText, hadMalformedData).
+func parseLocalizedText(raw json.RawMessage) (string, bool) {
 	t := trimJSONWhitespace(raw)
 	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
-		return ""
+		return "", false
 	}
 	if t[0] == '"' {
 		var s string
-		if err := json.Unmarshal(t, &s); err == nil {
-			return strings.TrimSpace(s)
+		if err := json.Unmarshal(t, &s); err != nil {
+			return "", true
 		}
-		return ""
+		return strings.TrimSpace(s), false
 	}
 	if t[0] == '[' {
-		var items []struct {
-			Text     string `json:"text"`
-			Language string `json:"language"`
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(t, &rawItems); err != nil {
+			return "", true
 		}
-		if err := json.Unmarshal(t, &items); err != nil || len(items) == 0 {
-			return ""
+		hadMalformed := false
+		if len(rawItems) > maxLocalizedEntries {
+			rawItems = rawItems[:maxLocalizedEntries]
+			hadMalformed = true
+		}
+		type locEntry struct {
+			text string
+			lang string
+		}
+		valid := make([]locEntry, 0, len(rawItems))
+		for _, elem := range rawItems {
+			obj, err := decodeExactObject(elem)
+			if err != nil {
+				hadMalformed = true
+				continue
+			}
+			txtRaw, hasTxt := obj["text"]
+			if !hasTxt {
+				hadMalformed = true
+				continue
+			}
+			txt, okTxt := parseRequiredPlainString(txtRaw)
+			if !okTxt {
+				hadMalformed = true
+				continue
+			}
+			lang := ""
+			if langRaw, hasLang := obj["language"]; hasLang && isPresentNonNull(langRaw) {
+				if l, okLang := parseRequiredPlainString(langRaw); okLang {
+					lang = strings.ToLower(l)
+				} else {
+					hadMalformed = true
+				}
+			}
+			valid = append(valid, locEntry{text: txt, lang: lang})
+		}
+		if len(valid) == 0 {
+			return "", hadMalformed || len(rawItems) > 0
 		}
 		prefs := []string{"es", "en", "ca", "eu", "gl"}
 		for _, pref := range prefs {
-			for _, it := range items {
-				txt := strings.TrimSpace(it.Text)
-				if txt == "" {
-					continue
-				}
-				lang := strings.ToLower(strings.TrimSpace(it.Language))
-				if lang == pref || strings.HasPrefix(lang, pref+"-") {
-					return txt
+			for _, it := range valid {
+				if it.lang == pref || strings.HasPrefix(it.lang, pref+"-") {
+					return it.text, hadMalformed
 				}
 			}
 		}
-		for _, it := range items {
-			if txt := strings.TrimSpace(it.Text); txt != "" {
-				return txt
-			}
-		}
+		return valid[0].text, hadMalformed
 	}
-	return ""
+	return "", true
 }
 
 // parseOptionalNonNegInt decodes a non-negative integer JSON token.
@@ -739,7 +1146,9 @@ func parseOptionalGBFSBool(raw json.RawMessage) (*bool, bool) {
 }
 
 // parseGBFSTimestamp parses EITHER a GBFS v2.3 Unix epoch integer OR a GBFS v3.0 RFC 3339 string,
-// normalizing valid timestamps to RFC 3339 UTC. Missing/null/0 timestamps return ("", false).
+// normalizing valid timestamps to RFC 3339 UTC within the four-digit RFC 3339 year range.
+// Missing, null, integer 0, and literal 1970-01-01T00:00:00Z unreported sentinels return ("", false).
+// Out-of-range epochs (e.g. millisecond timestamps) and unparseable values return ("", true).
 func parseGBFSTimestamp(raw json.RawMessage) (string, bool) {
 	t := trimJSONWhitespace(raw)
 	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
@@ -754,45 +1163,73 @@ func parseGBFSTimestamp(raw json.RawMessage) (string, bool) {
 		if s == "" {
 			return "", false
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return parsed.UTC().Format(time.RFC3339), false
+		parsed, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			parsed, err = time.Parse(time.RFC3339, s)
+			if err != nil {
+				return "", true
+			}
 		}
-		if parsed, err := time.Parse(time.RFC3339, s); err == nil {
-			return parsed.UTC().Format(time.RFC3339), false
+		utc := parsed.UTC()
+		if utc.Unix() == 0 {
+			return "", false
 		}
-		return "", true
+		if utc.Year() < 1970 || utc.Year() > 9999 {
+			return "", true
+		}
+		return utc.Format(time.RFC3339), false
 	}
 	n, err := ParseExactJSONInt64(t)
 	if err != nil {
 		return "", true
 	}
-	if n <= 0 {
-		// GBFS feeds commonly use 0 to indicate unreported timestamp; omit rather than emit 1970-01-01.
+	if n == 0 {
+		// GBFS feeds commonly use 0 to indicate unreported timestamp; omit consistently with 1970-01-01T00:00:00Z.
 		return "", false
+	}
+	if n < 0 || n > maxGBFSEpochSeconds {
+		return "", true
 	}
 	return time.Unix(n, 0).UTC().Format(time.RFC3339), false
 }
 
-func parseVehicleTypesAvailable(raw json.RawMessage) []VehicleTypeCount {
+// parseVehicleTypesAvailable decodes vehicle_types_available with exact keys.
+// Returns (entries, completeBreakdown, hadMalformed).
+func parseVehicleTypesAvailable(raw json.RawMessage) ([]VehicleTypeCount, bool, bool) {
 	t := trimJSONWhitespace(raw)
-	if len(t) == 0 || t[0] != '[' {
-		return nil
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil, false, false
 	}
-	var items []struct {
-		VehicleTypeID string          `json:"vehicle_type_id"`
-		Count         json.RawMessage `json:"count"`
+	if t[0] != '[' {
+		return nil, false, true
 	}
-	if err := json.Unmarshal(t, &items); err != nil || len(items) == 0 {
-		return nil
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(t, &rawItems); err != nil {
+		return nil, false, true
 	}
-	out := make([]VehicleTypeCount, 0, len(items))
-	for _, it := range items {
-		id := strings.TrimSpace(it.VehicleTypeID)
-		if id == "" {
+	if len(rawItems) == 0 {
+		return nil, false, false
+	}
+	hadMalformed := false
+	if len(rawItems) > maxVehicleTypeEntries {
+		rawItems = rawItems[:maxVehicleTypeEntries]
+		hadMalformed = true
+	}
+	out := make([]VehicleTypeCount, 0, len(rawItems))
+	for _, elem := range rawItems {
+		obj, err := decodeExactObject(elem)
+		if err != nil {
+			hadMalformed = true
 			continue
 		}
-		c, malformed := parseOptionalNonNegInt(it.Count)
+		id, okID := parseRequiredPlainString(obj["vehicle_type_id"])
+		if !okID || HasInvalidInputText(id) || utf8.RuneCountInString(id) > maxStationIDLen {
+			hadMalformed = true
+			continue
+		}
+		c, malformed := parseOptionalNonNegInt(obj["count"])
 		if malformed || c == nil {
+			hadMalformed = true
 			continue
 		}
 		out = append(out, VehicleTypeCount{
@@ -801,9 +1238,9 @@ func parseVehicleTypesAvailable(raw json.RawMessage) []VehicleTypeCount {
 		})
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, false, hadMalformed
 	}
-	return out
+	return out, !hadMalformed, hadMalformed
 }
 
 func formatStationMismatchWarning(filterName string, missingCount int) string {

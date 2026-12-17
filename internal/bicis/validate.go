@@ -1,6 +1,7 @@
 package bicis
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -41,6 +42,34 @@ func HasInvalidInputText(s string) bool {
 		}
 	}
 	return false
+}
+
+// EscapeJSONDisplayControls escapes C1 controls, DEL, BiDi directional overrides/isolates/marks,
+// and Unicode line/paragraph separators inside already-encoded JSON bytes so terminal viewers
+// cannot be spoofed while machine JSON decoders still recover the exact original string values.
+func EscapeJSONDisplayControls(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if shouldEscapeDisplayRune(r) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+func shouldEscapeDisplayRune(r rune) bool {
+	return r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) ||
+		r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x2028 || r == 0x2029
 }
 
 // HasUnpairedSurrogateEscape scans raw JSON bytes for unpaired UTF-16 surrogate escapes
@@ -451,8 +480,14 @@ func ValidateSystemFilter(f SystemFilter) error {
 	if HasInvalidInputText(f.City) || utf8.RuneCountInString(f.City) > maxQueryLen {
 		return &ValidationError{Message: "city filter must be valid UTF-8 (<= 200 chars) without control characters"}
 	}
+	if strings.TrimSpace(f.City) != "" && FoldText(f.City) == "" {
+		return &ValidationError{Message: "city filter contains no searchable characters"}
+	}
 	if HasInvalidInputText(f.Region) || utf8.RuneCountInString(f.Region) > maxQueryLen {
 		return &ValidationError{Message: "region filter must be valid UTF-8 (<= 200 chars) without control characters"}
+	}
+	if strings.TrimSpace(f.Region) != "" && FoldText(f.Region) == "" {
+		return &ValidationError{Message: "region filter contains no searchable characters"}
 	}
 	if HasInvalidInputText(f.Version) {
 		return &ValidationError{Message: "version filter must be valid UTF-8 without control characters"}
@@ -488,6 +523,9 @@ func ValidateStationsOptions(system string, opts StationsOptions) error {
 	if HasInvalidInputText(opts.Query) || utf8.RuneCountInString(opts.Query) > maxQueryLen {
 		return &ValidationError{Message: "query must be valid UTF-8 (<= 200 chars) without control characters"}
 	}
+	if strings.TrimSpace(opts.Query) != "" && FoldText(opts.Query) == "" {
+		return &ValidationError{Message: "query filter contains no searchable characters"}
+	}
 	if opts.MinBikes != nil && (*opts.MinBikes < 0 || *opts.MinBikes > maxAvailability) {
 		return &ValidationError{Message: fmt.Sprintf("min_bikes must be between 0 and %d", maxAvailability)}
 	}
@@ -514,8 +552,11 @@ func ValidateStationStatusArgs(system, stationID string) error {
 	if HasInvalidInputText(stationID) {
 		return &ValidationError{Message: "station_id must be valid UTF-8 without control characters"}
 	}
+	if utf8.RuneCountInString(stationID) > maxStationIDLen {
+		return &ValidationError{Message: fmt.Sprintf("station_id must be at most %d characters", maxStationIDLen)}
+	}
 	trimmed := strings.TrimSpace(stationID)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxStationIDLen {
+	if trimmed == "" {
 		return &ValidationError{Message: fmt.Sprintf("station_id must be 1..%d non-blank characters", maxStationIDLen)}
 	}
 	return nil
@@ -529,12 +570,10 @@ func ValidateNearbyOptions(lat, lon float64, opts NearbyOptions) error {
 	if math.IsNaN(opts.RadiusKm) || math.IsInf(opts.RadiusKm, 0) || opts.RadiusKm <= 0 || opts.RadiusKm > maxNearbyRadius {
 		return &ValidationError{Message: fmt.Sprintf("radius_km must be greater than 0 and at most %.0f", maxNearbyRadius)}
 	}
-	if strings.TrimSpace(opts.System) != "" {
+	if opts.System != "" {
 		if err := validateSystemToken(opts.System); err != nil {
 			return err
 		}
-	} else if HasInvalidInputText(opts.System) {
-		return &ValidationError{Message: "system must be valid UTF-8 without control characters"}
 	}
 	if opts.MinBikes != nil && (*opts.MinBikes < 0 || *opts.MinBikes > maxAvailability) {
 		return &ValidationError{Message: fmt.Sprintf("min_bikes must be between 0 and %d", maxAvailability)}
@@ -552,9 +591,15 @@ func validateSystemToken(system string) error {
 	if HasInvalidInputText(system) {
 		return &ValidationError{Message: "system must be valid UTF-8 without control characters"}
 	}
+	if utf8.RuneCountInString(system) > maxQueryLen {
+		return &ValidationError{Message: fmt.Sprintf("system must be at most %d characters", maxQueryLen)}
+	}
 	trimmed := strings.TrimSpace(system)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxQueryLen {
+	if trimmed == "" {
 		return &ValidationError{Message: "system is required (run 'bicis systems' to list valid system IDs)"}
+	}
+	if FoldText(trimmed) == "" {
+		return &ValidationError{Message: "system contains no searchable characters"}
 	}
 	return nil
 }

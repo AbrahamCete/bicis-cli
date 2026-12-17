@@ -53,21 +53,24 @@ func (e *UpstreamError) Error() string {
 	return "upstream error"
 }
 
-// SystemInfo describes one verified Spanish public bike-sharing system in the embedded registry.
+// SystemInfo describes one verified Spanish bike-sharing system in the embedded registry.
 type SystemInfo struct {
-	ID               string   `json:"id"`
-	GBFSSystemID     string   `json:"gbfs_system_id"`
-	Name             string   `json:"name"`
-	City             string   `json:"city"`
-	Region           string   `json:"region"`
-	GBFSVersion      string   `json:"gbfs_version"`
-	DiscoveryURL     string   `json:"discovery_url"`
-	WebsiteURL       string   `json:"website_url,omitempty"`
-	CenterLat        float64  `json:"center_lat"`
-	CenterLon        float64  `json:"center_lon"`
-	CoverageRadiusKm float64  `json:"coverage_radius_km"`
-	AllowedHosts     []string `json:"-"`
-	Aliases          []string `json:"-"`
+	ID                  string   `json:"id"`
+	GBFSSystemID        string   `json:"gbfs_system_id"`
+	Name                string   `json:"name"`
+	City                string   `json:"city"`
+	Region              string   `json:"region"`
+	GBFSVersion         string   `json:"gbfs_version"`
+	AccessType          string   `json:"access_type,omitempty"`
+	DefaultNearby       bool     `json:"default_nearby"`
+	DiscoveryURL        string   `json:"discovery_url"`
+	WebsiteURL          string   `json:"website_url,omitempty"`
+	CenterLat           float64  `json:"center_lat"`
+	CenterLon           float64  `json:"center_lon"`
+	CoverageRadiusKm    float64  `json:"coverage_radius_km"`
+	AllowedHosts        []string `json:"-"`
+	AllowedPathPrefixes []string `json:"-"`
+	Aliases             []string `json:"-"`
 }
 
 // SystemFilter filters the embedded systems registry offline.
@@ -86,15 +89,33 @@ type SystemsResult struct {
 	Source        string       `json:"source"`
 }
 
-// FeedMetadata captures live GBFS discovery/feed freshness metadata without fabricating missing fields.
+// FeedMetadata captures live GBFS discovery, station_information, and station_status freshness
+// separately without mixing TTLs and timestamps across sources or fabricating missing fields.
 type FeedMetadata struct {
 	GBFSVersion          string `json:"gbfs_version,omitempty"`
 	TTL                  *int   `json:"ttl,omitempty"`
 	LastUpdated          string `json:"last_updated,omitempty"`
+	DiscoveryUpdated     string `json:"discovery_updated,omitempty"`
+	DiscoveryTTL         *int   `json:"discovery_ttl,omitempty"`
 	StationInfoUpdated   string `json:"station_info_updated,omitempty"`
+	StationInfoTTL       *int   `json:"station_info_ttl,omitempty"`
 	StationStatusUpdated string `json:"station_status_updated,omitempty"`
 	StationStatusTTL     *int   `json:"station_status_ttl,omitempty"`
 	DiscoveryURL         string `json:"discovery_url"`
+	BaseURLOverride      bool   `json:"base_url_override,omitempty"`
+}
+
+// SystemFeedSummary records per-system freshness metadata for a succeeded system in nearby queries.
+type SystemFeedSummary struct {
+	SystemID             string `json:"system_id"`
+	GBFSVersion          string `json:"gbfs_version,omitempty"`
+	StationStatusUpdated string `json:"station_status_updated,omitempty"`
+	StationStatusTTL     *int   `json:"station_status_ttl,omitempty"`
+	StationInfoUpdated   string `json:"station_info_updated,omitempty"`
+	StationInfoTTL       *int   `json:"station_info_ttl,omitempty"`
+	DiscoveryUpdated     string `json:"discovery_updated,omitempty"`
+	DiscoveryTTL         *int   `json:"discovery_ttl,omitempty"`
+	BaseURLOverride      bool   `json:"base_url_override,omitempty"`
 }
 
 // VehicleTypeCount represents available vehicles broken down by operator vehicle_type_id.
@@ -118,6 +139,7 @@ type Station struct {
 	PostCode              string             `json:"post_code,omitempty"`
 	Lat                   *float64           `json:"lat,omitempty"`
 	Lon                   *float64           `json:"lon,omitempty"`
+	CoordsStatus          string             `json:"coords_status,omitempty"`
 	Capacity              *int               `json:"capacity,omitempty"`
 	BikesAvailable        *int               `json:"bikes_available,omitempty"`
 	BikesDisabled         *int               `json:"bikes_disabled,omitempty"`
@@ -130,6 +152,7 @@ type Station struct {
 	IsCharging            *bool              `json:"is_charging,omitempty"`
 	LastReported          string             `json:"last_reported,omitempty"`
 	VehicleTypesAvailable []VehicleTypeCount `json:"vehicle_types_available,omitempty"`
+	VehicleTypesMismatch  bool               `json:"vehicle_types_mismatch,omitempty"`
 	HasStatus             bool               `json:"has_status"`
 }
 
@@ -186,42 +209,55 @@ type NearbyStation struct {
 
 // NearbyResult is the JSON envelope returned by `bicis nearby` / `bicis_nearby_stations`.
 type NearbyResult struct {
-	Lat              float64         `json:"lat"`
-	Lon              float64         `json:"lon"`
-	RadiusKm         float64         `json:"radius_km"`
-	CandidateSystems []string        `json:"candidate_systems"`
-	SystemsQueried   int             `json:"systems_queried"`
-	SystemsSucceeded int             `json:"systems_succeeded"`
-	SystemsFailed    int             `json:"systems_failed"`
-	TotalMatching    int             `json:"total_matching"`
-	Limit            int             `json:"limit"`
-	Count            int             `json:"count"`
-	Stations         []NearbyStation `json:"stations"`
-	Warnings         []string        `json:"warnings,omitempty"`
-	Notes            []string        `json:"notes,omitempty"`
-	Source           string          `json:"source"`
+	Lat              float64                      `json:"lat"`
+	Lon              float64                      `json:"lon"`
+	RadiusKm         float64                      `json:"radius_km"`
+	CandidateSystems []string                     `json:"candidate_systems"`
+	SystemsQueried   int                          `json:"systems_queried"`
+	SystemsSucceeded int                          `json:"systems_succeeded"`
+	SystemsFailed    int                          `json:"systems_failed"`
+	SystemFeeds      map[string]SystemFeedSummary `json:"system_feeds,omitempty"`
+	TotalMatching    int                          `json:"total_matching"`
+	Limit            int                          `json:"limit"`
+	Count            int                          `json:"count"`
+	Stations         []NearbyStation              `json:"stations"`
+	Warnings         []string                     `json:"warnings,omitempty"`
+	Notes            []string                     `json:"notes,omitempty"`
+	Source           string                       `json:"source"`
 }
 
 // SystemSummary is the live aggregate overview returned by `bicis summary` / `bicis_system_summary`.
 type SystemSummary struct {
-	System                 SystemInfo   `json:"system"`
-	Feed                   FeedMetadata `json:"feed"`
-	TotalStations          int          `json:"total_stations"`
-	StationsWithStatus     int          `json:"stations_with_status"`
-	StationsInstalled      int          `json:"stations_installed"`
-	StationsRenting        int          `json:"stations_renting"`
-	StationsReturning      int          `json:"stations_returning"`
-	StationsReportingBikes int          `json:"stations_reporting_bikes"`
-	StationsReportingDocks int          `json:"stations_reporting_docks"`
-	StationsWithBikes      int          `json:"stations_with_bikes"`
-	StationsWithDocks      int          `json:"stations_with_docks"`
-	TotalBikesAvailable    *int         `json:"total_bikes_available,omitempty"`
-	TotalBikesDisabled     *int         `json:"total_bikes_disabled,omitempty"`
-	TotalDocksAvailable    *int         `json:"total_docks_available,omitempty"`
-	TotalDocksDisabled     *int         `json:"total_docks_disabled,omitempty"`
-	TotalCapacity          *int         `json:"total_capacity,omitempty"`
-	Warnings               []string     `json:"warnings,omitempty"`
-	Source                 string       `json:"source"`
+	System                         SystemInfo   `json:"system"`
+	Feed                           FeedMetadata `json:"feed"`
+	TotalStations                  int          `json:"total_stations"`
+	StationsWithStatus             int          `json:"stations_with_status"`
+	StationsInstalled              int          `json:"stations_installed"`
+	StationsReportingInstalled     int          `json:"stations_reporting_installed"`
+	StationsRenting                int          `json:"stations_renting"`
+	StationsReportingRenting       int          `json:"stations_reporting_renting"`
+	StationsReturning              int          `json:"stations_returning"`
+	StationsReportingReturning     int          `json:"stations_reporting_returning"`
+	StationsReportingBikes         int          `json:"stations_reporting_bikes"`
+	StationsReportingDocks         int          `json:"stations_reporting_docks"`
+	StationsReportingUsableBikes   int          `json:"stations_reporting_usable_bikes"`
+	StationsReportingUsableDocks   int          `json:"stations_reporting_usable_docks"`
+	StationsReportingBikesDisabled int          `json:"stations_reporting_bikes_disabled"`
+	StationsReportingDocksDisabled int          `json:"stations_reporting_docks_disabled"`
+	StationsReportingCapacity      int          `json:"stations_reporting_capacity"`
+	StationsWithBikes              int          `json:"stations_with_bikes"`
+	StationsWithDocks              int          `json:"stations_with_docks"`
+	StationsWithUsableBikes        int          `json:"stations_with_usable_bikes"`
+	StationsWithUsableDocks        int          `json:"stations_with_usable_docks"`
+	TotalBikesAvailable            *int         `json:"total_bikes_available,omitempty"`
+	UsableBikesAvailable           *int         `json:"usable_bikes_available,omitempty"`
+	TotalBikesDisabled             *int         `json:"total_bikes_disabled,omitempty"`
+	TotalDocksAvailable            *int         `json:"total_docks_available,omitempty"`
+	UsableDocksAvailable           *int         `json:"usable_docks_available,omitempty"`
+	TotalDocksDisabled             *int         `json:"total_docks_disabled,omitempty"`
+	TotalCapacity                  *int         `json:"total_capacity,omitempty"`
+	Warnings                       []string     `json:"warnings,omitempty"`
+	Source                         string       `json:"source"`
 }
 
 // ValidStationSorts enumerates valid sort keys for `stations`.

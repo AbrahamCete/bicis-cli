@@ -43,14 +43,17 @@ type ClientOption func(*Client)
 // WithBaseURL configures a loopback-only base URL override for local offline testing.
 // When set, system `<id>` discovery routes to `<baseURL>/<id>/gbfs.json` and all feed URLs
 // and redirects are constrained strictly to that loopback origin with proxies disabled.
+// Invalid or empty values fail closed with a ValidationError on any network call.
 func WithBaseURL(raw string) ClientOption {
 	return func(c *Client) {
-		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-		if canon, err := ValidateLoopbackBaseURL(trimmed); err == nil {
-			c.baseURL = canon
+		canon, err := ValidateLoopbackBaseURL(raw)
+		if err != nil {
+			c.baseURL = ""
+			c.baseURLErr = err
 			return
 		}
-		c.baseURL = trimmed
+		c.baseURL = canon
+		c.baseURLErr = nil
 	}
 }
 
@@ -84,6 +87,7 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 // Client is a hardened read-only HTTP client for Spain's 25 public GBFS bike-sharing feeds.
 type Client struct {
 	baseURL          string
+	baseURLErr       error
 	baseTransport    http.RoundTripper
 	customHTTPClient *http.Client
 	retryDelay       time.Duration
@@ -181,10 +185,35 @@ func canonicalPort(u *url.URL) string {
 }
 
 type originPolicy struct {
-	allowedScheme string
-	allowedPort   string
-	allowedHosts  []string
-	loopbackMode  bool
+	allowedScheme       string
+	allowedPort         string
+	allowedHosts        []string
+	allowedPathPrefixes []string
+	loopbackMode        bool
+}
+
+func (p originPolicy) validateTenantPath(u *url.URL) bool {
+	if len(p.allowedPathPrefixes) == 0 {
+		return true
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.RawPath, "\\") {
+		return false
+	}
+	escapedLower := strings.ToLower(u.EscapedPath())
+	if strings.Contains(escapedLower, "%2e") || strings.Contains(escapedLower, "%2f") || strings.Contains(escapedLower, "%5c") {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	for _, prefix := range p.allowedPathPrefixes {
+		if strings.HasPrefix(u.Path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p originPolicy) validateURL(raw string, label string) (*url.URL, error) {
@@ -218,6 +247,9 @@ func (p originPolicy) validateURL(raw string, label string) (*url.URL, error) {
 	}
 	if !hostAllowed {
 		return nil, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream %s URL targeted unverified origin host (blocked)", label)}}
+	}
+	if !p.validateTenantPath(u) {
+		return nil, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream %s URL targeted unverified system path on shared origin (blocked)", label)}}
 	}
 
 	u.Scheme = strings.ToLower(u.Scheme)
@@ -261,6 +293,9 @@ func (p originPolicy) checkRedirect(req *http.Request, via []*http.Request) erro
 	if !hostAllowed {
 		return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted cross-origin redirect (blocked)"}}
 	}
+	if !p.validateTenantPath(req.URL) {
+		return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted cross-system redirect on shared origin (blocked)"}}
+	}
 
 	req.URL.Scheme = strings.ToLower(req.URL.Scheme)
 	if p.loopbackMode {
@@ -277,6 +312,9 @@ func (p originPolicy) checkRedirect(req *http.Request, via []*http.Request) erro
 }
 
 func (c *Client) systemEndpointAndPolicy(sys SystemInfo) (string, originPolicy, error) {
+	if c.baseURLErr != nil {
+		return "", originPolicy{}, c.baseURLErr
+	}
 	if c.baseURL != "" {
 		baseU, err := url.Parse(c.baseURL)
 		if err != nil || baseU.Host == "" {
@@ -311,10 +349,11 @@ func (c *Client) systemEndpointAndPolicy(sys SystemInfo) (string, originPolicy, 
 		addHost(h)
 	}
 	pol := originPolicy{
-		allowedScheme: "https",
-		allowedPort:   canonicalPort(discU),
-		allowedHosts:  allowedHosts,
-		loopbackMode:  false,
+		allowedScheme:       "https",
+		allowedPort:         canonicalPort(discU),
+		allowedHosts:        allowedHosts,
+		allowedPathPrefixes: append([]string(nil), sys.AllowedPathPrefixes...),
+		loopbackMode:        false,
 	}
 	return sys.DiscoveryURL, pol, nil
 }
@@ -325,10 +364,44 @@ func (c *Client) Systems(filter SystemFilter) (*SystemsResult, error) {
 }
 
 type systemSnapshot struct {
-	System   SystemInfo
-	Feed     FeedMetadata
-	Stations []Station
-	Warnings []string
+	System          SystemInfo
+	Feed            FeedMetadata
+	Stations        []Station
+	OrphanStatusIDs map[string]bool
+	Warnings        []string
+}
+
+func isBlockedError(err error) bool {
+	var ue *UpstreamError
+	return errors.As(err, &ue) && ue.Blocked
+}
+
+func isRentingExplicitlyClosed(st Station) bool {
+	return (st.IsInstalled != nil && !*st.IsInstalled) || (st.IsRenting != nil && !*st.IsRenting)
+}
+
+func isReturningExplicitlyClosed(st Station) bool {
+	return (st.IsInstalled != nil && !*st.IsInstalled) || (st.IsReturning != nil && !*st.IsReturning)
+}
+
+func resolveConsistentGBFSVersion(sysID, discVer, infoVer, statusVer, fallback string) (string, error) {
+	declared := ""
+	for _, v := range []string{discVer, infoVer, statusVer} {
+		if v == "" {
+			continue
+		}
+		if !isSupportedGBFSVersion(v) {
+			return "", &UpstreamError{Message: fmt.Sprintf("GBFS feeds for %s declared unsupported version %q", sysID, v)}
+		}
+		if declared != "" && declared != v {
+			return "", &UpstreamError{Message: fmt.Sprintf("GBFS feeds for %s declared conflicting versions (%s vs %s)", sysID, declared, v)}
+		}
+		declared = v
+	}
+	if declared != "" {
+		return declared, nil
+	}
+	return fallback, nil
 }
 
 func (c *Client) fetchSystemSnapshot(ctx context.Context, sys SystemInfo) (*systemSnapshot, error) {
@@ -372,6 +445,9 @@ func (c *Client) fetchSystemSnapshot(ctx context.Context, sys SystemInfo) (*syst
 		return nil, err
 	}
 
+	pairCtx, pairCancel := context.WithCancel(ctx)
+	defer pairCancel()
+
 	var (
 		infoBody   []byte
 		statusBody []byte
@@ -382,14 +458,29 @@ func (c *Client) fetchSystemSnapshot(ctx context.Context, sys SystemInfo) (*syst
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		infoBody, infoErr = c.getJSON(ctx, infoU.String(), policy, sys.ID+"/station_information")
+		infoBody, infoErr = c.getJSON(pairCtx, infoU.String(), policy, sys.ID+"/station_information")
+		if infoErr != nil {
+			pairCancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		statusBody, statusErr = c.getJSON(ctx, statusU.String(), policy, sys.ID+"/station_status")
+		statusBody, statusErr = c.getJSON(pairCtx, statusU.String(), policy, sys.ID+"/station_status")
+		if statusErr != nil {
+			pairCancel()
+		}
 	}()
 	wg.Wait()
 
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if isBlockedError(infoErr) {
+		return nil, infoErr
+	}
+	if isBlockedError(statusErr) {
+		return nil, statusErr
+	}
 	if infoErr != nil {
 		return nil, infoErr
 	}
@@ -401,55 +492,63 @@ func (c *Client) fetchSystemSnapshot(ctx context.Context, sys SystemInfo) (*syst
 	if err != nil {
 		return nil, err
 	}
-	statusFeed, err := decodeStationStatus(statusBody)
+	fallbackVer := disc.Version
+	if fallbackVer == "" {
+		fallbackVer = infoFeed.Version
+	}
+	if fallbackVer == "" {
+		fallbackVer = sys.GBFSVersion
+	}
+	statusFeed, err := decodeStationStatus(statusBody, fallbackVer)
 	if err != nil {
 		return nil, err
 	}
 
-	stations, warnings := mergeStations(sys, infoFeed, statusFeed)
-	ver := disc.Version
-	if ver == "" {
-		ver = statusFeed.Version
+	ver, err := resolveConsistentGBFSVersion(sys.ID, disc.Version, infoFeed.Version, statusFeed.Version, sys.GBFSVersion)
+	if err != nil {
+		return nil, err
 	}
-	if ver == "" {
-		ver = infoFeed.Version
-	}
-	if ver == "" {
-		ver = sys.GBFSVersion
+	if len(infoFeed.Stations) == 0 && len(statusFeed.ByID) > 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("GBFS snapshot for %s is unusable: station_information is empty while station_status reported %d station(s)", sys.ID, len(statusFeed.ByID))}
 	}
 
-	lastUpd := statusFeed.LastUpdated
-	if lastUpd == "" {
-		lastUpd = disc.LastUpdated
-	}
-	if lastUpd == "" {
-		lastUpd = infoFeed.LastUpdated
-	}
+	stations, orphanStatusIDs, mergeWarnings := mergeStations(sys, infoFeed, statusFeed)
+	warnings := make([]string, 0, len(disc.Warnings)+len(mergeWarnings))
+	warnings = append(warnings, disc.Warnings...)
+	warnings = append(warnings, mergeWarnings...)
 
 	feedMeta := FeedMetadata{
 		GBFSVersion:          ver,
-		TTL:                  disc.TTL,
-		LastUpdated:          lastUpd,
+		TTL:                  statusFeed.TTL,
+		LastUpdated:          statusFeed.LastUpdated,
+		DiscoveryUpdated:     disc.LastUpdated,
+		DiscoveryTTL:         disc.TTL,
 		StationInfoUpdated:   infoFeed.LastUpdated,
+		StationInfoTTL:       infoFeed.TTL,
 		StationStatusUpdated: statusFeed.LastUpdated,
 		StationStatusTTL:     statusFeed.TTL,
 		DiscoveryURL:         sys.DiscoveryURL,
+		BaseURLOverride:      c.baseURL != "",
 	}
 
 	return &systemSnapshot{
-		System:   sys,
-		Feed:     feedMeta,
-		Stations: stations,
-		Warnings: warnings,
+		System:          sys,
+		Feed:            feedMeta,
+		Stations:        stations,
+		OrphanStatusIDs: orphanStatusIDs,
+		Warnings:        warnings,
 	}, nil
 }
 
 // Stations fetches live merged station information and availability for one Spanish system,
 // applying client-side filtering, sorting, and pagination while warning if filters skip
-// stations with missing availability counts.
+// stations with missing availability counts or explicitly closed service flags.
 func (c *Client) Stations(ctx context.Context, system string, opts StationsOptions) (*StationsResult, error) {
 	if err := ValidateStationsOptions(system, opts); err != nil {
 		return nil, err
+	}
+	if c.baseURLErr != nil {
+		return nil, c.baseURLErr
 	}
 	sortKey, err := NormalizeStationSort(opts.Sort)
 	if err != nil {
@@ -472,6 +571,10 @@ func (c *Client) Stations(ctx context.Context, system string, opts StationsOptio
 	missingBikesFiltered := 0
 	missingDocksFiltered := 0
 	missingRentingFiltered := 0
+	closedRentingFiltered := 0
+	closedReturningFiltered := 0
+	unknownRentingMatched := 0
+	unknownReturningMatched := 0
 
 	for _, st := range snap.Stations {
 		if queryFold != "" {
@@ -487,7 +590,7 @@ func (c *Client) Stations(ctx context.Context, system string, opts StationsOptio
 				missingRentingFiltered++
 				continue
 			}
-			if !*st.IsRenting {
+			if isRentingExplicitlyClosed(st) {
 				continue
 			}
 		}
@@ -499,6 +602,10 @@ func (c *Client) Stations(ctx context.Context, system string, opts StationsOptio
 			if *st.BikesAvailable < *opts.MinBikes {
 				continue
 			}
+			if *opts.MinBikes > 0 && isRentingExplicitlyClosed(st) {
+				closedRentingFiltered++
+				continue
+			}
 		}
 		if opts.MinDocks != nil {
 			if st.DocksAvailable == nil {
@@ -508,6 +615,16 @@ func (c *Client) Stations(ctx context.Context, system string, opts StationsOptio
 			if *st.DocksAvailable < *opts.MinDocks {
 				continue
 			}
+			if *opts.MinDocks > 0 && isReturningExplicitlyClosed(st) {
+				closedReturningFiltered++
+				continue
+			}
+		}
+		if opts.MinBikes != nil && *opts.MinBikes > 0 && st.IsRenting == nil {
+			unknownRentingMatched++
+		}
+		if opts.MinDocks != nil && *opts.MinDocks > 0 && st.IsReturning == nil {
+			unknownReturningMatched++
 		}
 		matched = append(matched, st)
 	}
@@ -520,6 +637,18 @@ func (c *Client) Stations(ctx context.Context, system string, opts StationsOptio
 	}
 	if missingDocksFiltered > 0 {
 		warnings = append(warnings, formatStationMismatchWarning("docks_available", missingDocksFiltered))
+	}
+	if closedRentingFiltered > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d station(s) with physical bikes because is_renting=false or is_installed=false", closedRentingFiltered))
+	}
+	if closedReturningFiltered > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d station(s) with physical docks because is_returning=false or is_installed=false", closedReturningFiltered))
+	}
+	if unknownRentingMatched > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d matched station(s) had unknown is_renting status", unknownRentingMatched))
+	}
+	if unknownReturningMatched > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d matched station(s) had unknown is_returning status", unknownReturningMatched))
 	}
 
 	sortStations(matched, sortKey)
@@ -557,6 +686,9 @@ func (c *Client) StationStatus(ctx context.Context, system, stationID string) (*
 	if err := ValidateStationStatusArgs(system, stationID); err != nil {
 		return nil, err
 	}
+	if c.baseURLErr != nil {
+		return nil, c.baseURLErr
+	}
 	sys, err := ResolveSystem(system)
 	if err != nil {
 		return nil, err
@@ -578,6 +710,11 @@ func (c *Client) StationStatus(ctx context.Context, system, stationID string) (*
 			}, nil
 		}
 	}
+	if snap.OrphanStatusIDs[targetID] {
+		return nil, &UpstreamError{
+			Message: fmt.Sprintf("station %q appeared in station_status without matching station_information in system %q", targetID, sys.ID),
+		}
+	}
 	return nil, &NotFoundError{
 		Code:    "not_found",
 		Message: fmt.Sprintf("station %q not found in system %q", targetID, sys.ID),
@@ -585,8 +722,9 @@ func (c *Client) StationStatus(ctx context.Context, system, stationID string) (*
 }
 
 // Nearby searches for live stations within radiusKm of (lat, lon) across either one specified
-// system or all candidate Spanish systems intersecting radiusKm + coverage radius.
-// Per-system errors are reported honestly in Warnings; if all candidate systems fail, UpstreamError is returned.
+// system or all eligible candidate Spanish systems intersecting radiusKm + coverage radius.
+// Per-system errors are reported honestly in Warnings; if all candidate systems fail or the
+// caller explicitly cancels the context, an error is returned.
 func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOptions) (*NearbyResult, error) {
 	if opts.RadiusKm == 0 {
 		opts.RadiusKm = 1.0
@@ -597,8 +735,12 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 	if err := ValidateNearbyOptions(lat, lon, opts); err != nil {
 		return nil, err
 	}
+	if c.baseURLErr != nil {
+		return nil, c.baseURLErr
+	}
 
 	var candidates []SystemInfo
+	var notes []string
 	if strings.TrimSpace(opts.System) != "" {
 		sys, err := ResolveSystem(opts.System)
 		if err != nil {
@@ -607,6 +749,9 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 		candidates = []SystemInfo{sys}
 	} else {
 		candidates = SelectNearbyCandidates(lat, lon, opts.RadiusKm)
+		if excluded := SelectExcludedNearbySystems(lat, lon, opts.RadiusKm); len(excluded) > 0 {
+			notes = append(notes, fmt.Sprintf("excluded non-default demo/pilot system(s) from unscoped nearby discovery: %s (pass --system <id> to query explicitly)", strings.Join(excluded, ", ")))
+		}
 	}
 
 	candIDs := make([]string, len(candidates))
@@ -615,6 +760,7 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 	}
 
 	if len(candidates) == 0 {
+		notes = append(notes, "no registered public bike-sharing system operates near these coordinates (note: Barcelona Bicing is excluded per issue #267)")
 		return &NearbyResult{
 			Lat:              lat,
 			Lon:              lon,
@@ -627,7 +773,7 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 			Limit:            opts.Limit,
 			Count:            0,
 			Stations:         []NearbyStation{},
-			Notes:            []string{"no registered public bike-sharing system operates near these coordinates (note: Barcelona Bicing is excluded per issue #267)"},
+			Notes:            notes,
 			Source:           SourceRegistry,
 		}, nil
 	}
@@ -657,16 +803,26 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 	}
 	wg.Wait()
 
+	// Explicit caller cancellation (e.g. SIGTERM/SIGINT) must never masquerade as partial success.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
+	}
+
 	var (
-		warnings             []string
-		matched              []NearbyStation
-		succeeded            int
-		failed               int
-		firstErr             error
-		skippedInvalidCoords int
-		missingBikesFiltered int
-		missingDocksFiltered int
+		warnings                []string
+		matched                 []NearbyStation
+		succeeded               int
+		failed                  int
+		firstErr                error
+		skippedInvalidCoords    int
+		missingBikesFiltered    int
+		missingDocksFiltered    int
+		closedRentingFiltered   int
+		closedReturningFiltered int
+		unknownRentingMatched   int
+		unknownReturningMatched int
 	)
+	systemFeeds := make(map[string]SystemFeedSummary, len(candidates))
 
 	for _, oc := range outcomes {
 		if oc.err != nil {
@@ -678,6 +834,17 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 			continue
 		}
 		succeeded++
+		systemFeeds[oc.sys.ID] = SystemFeedSummary{
+			SystemID:             oc.sys.ID,
+			GBFSVersion:          oc.snap.Feed.GBFSVersion,
+			StationStatusUpdated: oc.snap.Feed.StationStatusUpdated,
+			StationStatusTTL:     oc.snap.Feed.StationStatusTTL,
+			StationInfoUpdated:   oc.snap.Feed.StationInfoUpdated,
+			StationInfoTTL:       oc.snap.Feed.StationInfoTTL,
+			DiscoveryUpdated:     oc.snap.Feed.DiscoveryUpdated,
+			DiscoveryTTL:         oc.snap.Feed.DiscoveryTTL,
+			BaseURLOverride:      oc.snap.Feed.BaseURLOverride,
+		}
 		for _, w := range oc.snap.Warnings {
 			warnings = append(warnings, fmt.Sprintf("%s: %s", oc.sys.ID, w))
 		}
@@ -698,6 +865,10 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 				if *st.BikesAvailable < *opts.MinBikes {
 					continue
 				}
+				if *opts.MinBikes > 0 && isRentingExplicitlyClosed(st) {
+					closedRentingFiltered++
+					continue
+				}
 			}
 			if opts.MinDocks != nil {
 				if st.DocksAvailable == nil {
@@ -707,10 +878,20 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 				if *st.DocksAvailable < *opts.MinDocks {
 					continue
 				}
+				if *opts.MinDocks > 0 && isReturningExplicitlyClosed(st) {
+					closedReturningFiltered++
+					continue
+				}
+			}
+			if opts.MinBikes != nil && *opts.MinBikes > 0 && st.IsRenting == nil {
+				unknownRentingMatched++
+			}
+			if opts.MinDocks != nil && *opts.MinDocks > 0 && st.IsReturning == nil {
+				unknownReturningMatched++
 			}
 			matched = append(matched, NearbyStation{
 				Station:    st,
-				DistanceKm: math.Round(distKm*1000) / 1000,
+				DistanceKm: distKm,
 				DistanceM:  int(math.Round(distKm * 1000)),
 			})
 		}
@@ -737,7 +918,20 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 	if missingDocksFiltered > 0 {
 		warnings = append(warnings, formatStationMismatchWarning("docks_available", missingDocksFiltered))
 	}
+	if closedRentingFiltered > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d station(s) with physical bikes because is_renting=false or is_installed=false", closedRentingFiltered))
+	}
+	if closedReturningFiltered > 0 {
+		warnings = append(warnings, fmt.Sprintf("excluded %d station(s) with physical docks because is_returning=false or is_installed=false", closedReturningFiltered))
+	}
+	if unknownRentingMatched > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d matched station(s) had unknown is_renting status", unknownRentingMatched))
+	}
+	if unknownReturningMatched > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d matched station(s) had unknown is_returning status", unknownReturningMatched))
+	}
 
+	// Rank and limit by full-precision unrounded Haversine distance.
 	sort.SliceStable(matched, func(i, j int) bool {
 		if matched[i].DistanceKm != matched[j].DistanceKm {
 			return matched[i].DistanceKm < matched[j].DistanceKm
@@ -764,20 +958,26 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 		SystemsQueried:   len(candidates),
 		SystemsSucceeded: succeeded,
 		SystemsFailed:    failed,
+		SystemFeeds:      systemFeeds,
 		TotalMatching:    totalMatching,
 		Limit:            opts.Limit,
 		Count:            len(matched),
 		Stations:         matched,
 		Warnings:         warnings,
+		Notes:            notes,
 		Source:           SourceRegistry,
 	}, nil
 }
 
-// Summary fetches live feeds for one system and computes honest aggregate statistics.
-// Aggregate totals (bikes/docks/capacity) are omitted (nil) if no stations report that metric.
+// Summary fetches live feeds for one system and computes honest aggregate statistics,
+// separating physical inventory from usable (actively renting/returning) availability,
+// exposing per-metric reporting coverage, and checking all sums against integer overflow.
 func (c *Client) Summary(ctx context.Context, system string) (*SystemSummary, error) {
 	if err := validateSystemToken(system); err != nil {
 		return nil, err
+	}
+	if c.baseURLErr != nil {
+		return nil, c.baseURLErr
 	}
 	sys, err := ResolveSystem(system)
 	if err != nil {
@@ -797,71 +997,197 @@ func (c *Client) Summary(ctx context.Context, system string) (*SystemSummary, er
 	}
 
 	var (
-		bikesAvailSum    int
-		bikesDisSum      int
-		bikesDisReported int
-		docksAvailSum    int
-		docksDisSum      int
-		docksDisReported int
-		capSum           int
-		capReported      int
+		bikesAvailSum       int
+		bikesAvailOverflow  bool
+		usableBikesSum      int
+		usableBikesOverflow bool
+		bikesDisSum         int
+		bikesDisOverflow    bool
+		docksAvailSum       int
+		docksAvailOverflow  bool
+		usableDocksSum      int
+		usableDocksOverflow bool
+		docksDisSum         int
+		docksDisOverflow    bool
+		capSum              int
+		capOverflow         bool
+		nonRentingStations  int
+		nonReturningStation int
 	)
 
 	for _, st := range snap.Stations {
 		if st.HasStatus {
 			sum.StationsWithStatus++
 		}
-		if st.IsInstalled != nil && *st.IsInstalled {
-			sum.StationsInstalled++
+		if st.IsInstalled != nil {
+			sum.StationsReportingInstalled++
+			if *st.IsInstalled {
+				sum.StationsInstalled++
+			}
 		}
-		if st.IsRenting != nil && *st.IsRenting {
-			sum.StationsRenting++
+		if st.IsRenting != nil {
+			sum.StationsReportingRenting++
+			if *st.IsRenting {
+				sum.StationsRenting++
+			}
 		}
-		if st.IsReturning != nil && *st.IsReturning {
-			sum.StationsReturning++
+		if st.IsReturning != nil {
+			sum.StationsReportingReturning++
+			if *st.IsReturning {
+				sum.StationsReturning++
+			}
 		}
 		if st.BikesAvailable != nil {
 			sum.StationsReportingBikes++
-			bikesAvailSum += *st.BikesAvailable
+			if !bikesAvailOverflow {
+				if next, ok := checkedAddNonNeg(bikesAvailSum, *st.BikesAvailable); ok {
+					bikesAvailSum = next
+				} else {
+					bikesAvailOverflow = true
+				}
+			}
 			if *st.BikesAvailable > 0 {
 				sum.StationsWithBikes++
 			}
 		}
-		if st.BikesDisabled != nil {
-			bikesDisReported++
-			bikesDisSum += *st.BikesDisabled
+		if isRentingExplicitlyClosed(st) {
+			sum.StationsReportingUsableBikes++
+			if st.BikesAvailable != nil && *st.BikesAvailable > 0 {
+				nonRentingStations++
+			}
+		} else if st.IsRenting != nil && *st.IsRenting && st.BikesAvailable != nil {
+			sum.StationsReportingUsableBikes++
+			if !usableBikesOverflow {
+				if next, ok := checkedAddNonNeg(usableBikesSum, *st.BikesAvailable); ok {
+					usableBikesSum = next
+				} else {
+					usableBikesOverflow = true
+				}
+			}
+			if *st.BikesAvailable > 0 {
+				sum.StationsWithUsableBikes++
+			}
 		}
+
+		if st.BikesDisabled != nil {
+			sum.StationsReportingBikesDisabled++
+			if !bikesDisOverflow {
+				if next, ok := checkedAddNonNeg(bikesDisSum, *st.BikesDisabled); ok {
+					bikesDisSum = next
+				} else {
+					bikesDisOverflow = true
+				}
+			}
+		}
+
 		if st.DocksAvailable != nil {
 			sum.StationsReportingDocks++
-			docksAvailSum += *st.DocksAvailable
+			if !docksAvailOverflow {
+				if next, ok := checkedAddNonNeg(docksAvailSum, *st.DocksAvailable); ok {
+					docksAvailSum = next
+				} else {
+					docksAvailOverflow = true
+				}
+			}
 			if *st.DocksAvailable > 0 {
 				sum.StationsWithDocks++
 			}
 		}
+		if isReturningExplicitlyClosed(st) {
+			sum.StationsReportingUsableDocks++
+			if st.DocksAvailable != nil && *st.DocksAvailable > 0 {
+				nonReturningStation++
+			}
+		} else if st.IsReturning != nil && *st.IsReturning && st.DocksAvailable != nil {
+			sum.StationsReportingUsableDocks++
+			if !usableDocksOverflow {
+				if next, ok := checkedAddNonNeg(usableDocksSum, *st.DocksAvailable); ok {
+					usableDocksSum = next
+				} else {
+					usableDocksOverflow = true
+				}
+			}
+			if *st.DocksAvailable > 0 {
+				sum.StationsWithUsableDocks++
+			}
+		}
+
 		if st.DocksDisabled != nil {
-			docksDisReported++
-			docksDisSum += *st.DocksDisabled
+			sum.StationsReportingDocksDisabled++
+			if !docksDisOverflow {
+				if next, ok := checkedAddNonNeg(docksDisSum, *st.DocksDisabled); ok {
+					docksDisSum = next
+				} else {
+					docksDisOverflow = true
+				}
+			}
 		}
 		if st.Capacity != nil {
-			capReported++
-			capSum += *st.Capacity
+			sum.StationsReportingCapacity++
+			if !capOverflow {
+				if next, ok := checkedAddNonNeg(capSum, *st.Capacity); ok {
+					capSum = next
+				} else {
+					capOverflow = true
+				}
+			}
 		}
 	}
 
 	if sum.StationsReportingBikes > 0 {
-		sum.TotalBikesAvailable = &bikesAvailSum
+		if bikesAvailOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted total_bikes_available because aggregate count exceeded representable integer range")
+		} else {
+			sum.TotalBikesAvailable = &bikesAvailSum
+		}
 	}
-	if bikesDisReported > 0 {
-		sum.TotalBikesDisabled = &bikesDisSum
+	if sum.StationsReportingUsableBikes > 0 {
+		if usableBikesOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted usable_bikes_available because aggregate count exceeded representable integer range")
+		} else {
+			sum.UsableBikesAvailable = &usableBikesSum
+		}
+	}
+	if sum.StationsReportingBikesDisabled > 0 {
+		if bikesDisOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted total_bikes_disabled because aggregate count exceeded representable integer range")
+		} else {
+			sum.TotalBikesDisabled = &bikesDisSum
+		}
 	}
 	if sum.StationsReportingDocks > 0 {
-		sum.TotalDocksAvailable = &docksAvailSum
+		if docksAvailOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted total_docks_available because aggregate count exceeded representable integer range")
+		} else {
+			sum.TotalDocksAvailable = &docksAvailSum
+		}
 	}
-	if docksDisReported > 0 {
-		sum.TotalDocksDisabled = &docksDisSum
+	if sum.StationsReportingUsableDocks > 0 {
+		if usableDocksOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted usable_docks_available because aggregate count exceeded representable integer range")
+		} else {
+			sum.UsableDocksAvailable = &usableDocksSum
+		}
 	}
-	if capReported > 0 {
-		sum.TotalCapacity = &capSum
+	if sum.StationsReportingDocksDisabled > 0 {
+		if docksDisOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted total_docks_disabled because aggregate count exceeded representable integer range")
+		} else {
+			sum.TotalDocksDisabled = &docksDisSum
+		}
+	}
+	if sum.StationsReportingCapacity > 0 {
+		if capOverflow {
+			sum.Warnings = append(sum.Warnings, "omitted total_capacity because aggregate count exceeded representable integer range")
+		} else {
+			sum.TotalCapacity = &capSum
+		}
+	}
+	if nonRentingStations > 0 {
+		sum.Warnings = append(sum.Warnings, fmt.Sprintf("%d non-renting/uninstalled station(s) hold physical bikes excluded from usable_bikes_available", nonRentingStations))
+	}
+	if nonReturningStation > 0 {
+		sum.Warnings = append(sum.Warnings, fmt.Sprintf("%d non-returning/uninstalled station(s) hold physical docks excluded from usable_docks_available", nonReturningStation))
 	}
 
 	return sum, nil
@@ -1050,7 +1376,7 @@ func parseRetryAfterHeaders(values []string, now time.Time) (string, time.Durati
 	}
 	val := strings.TrimSpace(values[0])
 	if val == "" {
-		return "", 0, true
+		return "", -1, false
 	}
 	if len(val) > maxRetryAfterHintLen || HasInvalidInputText(val) {
 		return "", -1, false

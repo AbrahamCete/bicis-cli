@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/AbrahamCete/bicis-cli/internal/bicis"
 )
@@ -50,33 +49,8 @@ func writeError(stderr io.Writer, human bool, err error) int {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(cliErrorEnvelope{Error: body})
-	_, _ = stderr.Write(escapeJSONDisplayControls(buf.Bytes()))
+	_, _ = stderr.Write(bicis.EscapeJSONDisplayControls(buf.Bytes()))
 	return code
-}
-
-func escapeJSONDisplayControls(raw []byte) []byte {
-	var out bytes.Buffer
-	out.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		r, size := utf8.DecodeRune(raw[i:])
-		if shouldEscapeDisplayRune(r) {
-			fmt.Fprintf(&out, "\\u%04x", r)
-		} else {
-			out.Write(raw[i : i+size])
-		}
-		i += size
-	}
-	return out.Bytes()
-}
-
-func shouldEscapeDisplayRune(r rune) bool {
-	return r == 0x7f ||
-		(r >= 0x80 && r <= 0x9f) ||
-		r == 0x061c ||
-		r == 0x200e || r == 0x200f ||
-		(r >= 0x202a && r <= 0x202e) ||
-		(r >= 0x2066 && r <= 0x2069) ||
-		r == 0x2028 || r == 0x2029
 }
 
 func classifyError(err error) (int, cliErrorBody) {

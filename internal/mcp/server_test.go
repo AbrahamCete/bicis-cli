@@ -81,6 +81,9 @@ func runSession(t *testing.T, client *bicis.Client, lines []string, opts serveOp
 		}
 		out = append(out, r)
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scanner error reading MCP stdout: %v", err)
+	}
 	return out
 }
 
@@ -204,11 +207,31 @@ func TestMCPHardeningValidationAndErrors(t *testing.T) {
 }
 
 func TestMCPInflightIDCollisionCancellationAndTimeout(t *testing.T) {
-	srv := newMCPTestServer(t, 400*time.Millisecond)
+	reqStarted := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	var startOnce, cancelOnce atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/valenbisi/") {
+			if startOnce.CompareAndSwap(false, true) {
+				close(reqStarted)
+			}
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+				if cancelOnce.CompareAndSwap(false, true) {
+					close(reqCanceled)
+				}
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
 	defer srv.Close()
 	client := bicis.NewClient(bicis.WithBaseURL(srv.URL), bicis.WithRetryDelay(0))
 
-	// 1. In-flight duplicate ID collision (42 vs 42.0) AND client cancellation suppression.
+	// 1. In-flight duplicate ID collision (42 vs 42.0) AND client cancellation suppression
+	// driven via explicit channel synchronization (no fragile sleep timing).
 	pr, pw := io.Pipe()
 	var stdout bytes.Buffer
 	done := make(chan error, 1)
@@ -225,12 +248,16 @@ func TestMCPInflightIDCollisionCancellationAndTimeout(t *testing.T) {
 	}
 	writeLine(initRequest)
 	writeLine(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"bicis_system_summary","arguments":{"system":"valenbisi"}}}`)
-	time.Sleep(40 * time.Millisecond)
-	// Equivalent numeric ID 42.0 while 42 is in-flight -> must reject with -32600!
+	<-reqStarted
+	// Equivalent numeric ID 42.0 while 42 is in-flight -> must reject with null-ID -32600 (never attributing a second reply to 42)!
 	writeLine(`{"jsonrpc":"2.0","id":42.0,"method":"ping"}`)
-	// Cancel 42 -> server must suppress 42's tool response!
+	// Cancel 42 -> server must cancel upstream request and suppress 42's tool response!
 	writeLine(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42,"reason":"user abort"}}`)
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-reqCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream request for id=42 was not canceled")
+	}
 	_ = pw.Close()
 
 	if err := <-done; err != nil {
@@ -242,23 +269,31 @@ func TestMCPInflightIDCollisionCancellationAndTimeout(t *testing.T) {
 	sc := bufio.NewScanner(&stdout)
 	for sc.Scan() {
 		var r decodedResp
-		_ = json.Unmarshal(sc.Bytes(), &r)
-		if string(r.ID) == "42.0" && r.Error != nil && r.Error.Code == -32600 {
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatalf("invalid JSON response: %v", err)
+		}
+		if string(r.ID) == "null" && r.Error != nil && r.Error.Code == -32600 {
 			gotCollision = true
 		}
-		if string(r.ID) == "42" {
+		if string(r.ID) == "42" || string(r.ID) == "42.0" {
 			gotResp42Tool = true
 		}
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scanner error: %v", err)
+	}
 	if !gotCollision {
-		t.Fatalf("expected duplicate in-flight ID collision error for 42.0; stdout=%s", stdout.String())
+		t.Fatalf("expected duplicate active ID collision error (id=null, -32600); stdout=%s", stdout.String())
 	}
 	if gotResp42Tool {
-		t.Fatalf("expected cancelled request 42 response to be suppressed; stdout=%s", stdout.String())
+		t.Fatalf("expected zero responses attributable to canceled request 42; stdout=%s", stdout.String())
 	}
 
 	// 2. Explicit tool timeout produces isError: true timeout response (NOT suppressed!).
-	resps := runSession(t, client, []string{
+	slowSrv := newMCPTestServer(t, 400*time.Millisecond)
+	defer slowSrv.Close()
+	slowClient := bicis.NewClient(bicis.WithBaseURL(slowSrv.URL), bicis.WithRetryDelay(0))
+	resps := runSession(t, slowClient, []string{
 		initRequest,
 		`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"bicis_system_summary","arguments":{"system":"valenbisi"}}}`,
 	}, serveOptions{
