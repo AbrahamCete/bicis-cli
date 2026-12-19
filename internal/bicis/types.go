@@ -8,8 +8,6 @@ import (
 const (
 	// SourceRegistry identifies the MobilityData GBFS catalog used to verify Spain's public bike-sharing feeds.
 	SourceRegistry = "MobilityData GBFS catalog & municipal GBFS feeds (Spain)"
-	// BicingExclusionNote documents the intentional exclusion of Barcelona's Bicing system.
-	BicingExclusionNote = "Barcelona Bicing is intentionally excluded to avoid overlap with samuelcorsan/reforma-digital issue #267; metropolitan Barcelona AMBici is included."
 )
 
 // ValidationError signals invalid caller arguments, coordinates, flags, or configuration (CLI exit 2 / MCP -32602).

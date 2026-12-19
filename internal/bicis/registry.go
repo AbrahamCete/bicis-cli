@@ -6,11 +6,10 @@ import (
 	"strings"
 )
 
-// embeddedSystems holds the verified static registry of 25 Spanish bike-sharing systems
-// from MobilityData's official GBFS systems.csv catalog (23 municipal/metropolitan public
+// embeddedSystems holds the verified static registry of 26 Spanish bike-sharing systems
+// from MobilityData's official GBFS systems.csv catalog (24 municipal/metropolitan public
 // services, plus Lovesharing commercial/hotel-hosted Canarias network and BizkaiBizi 4.0
-// demo/pilot feed excluded from default unscoped nearby discovery). Barcelona Bicing is
-// intentionally excluded to avoid overlap with samuelcorsan/reforma-digital issue #267.
+// demo/pilot feed excluded from default unscoped nearby discovery).
 var embeddedSystems = []SystemInfo{
 	{
 		ID:                  "ambici",
@@ -137,6 +136,24 @@ var embeddedSystems = []SystemInfo{
 		AllowedHosts:        []string{"gbfs.nextbike.net"},
 		AllowedPathPrefixes: []string{"/maps/gbfs/v2/nextbike_ad/"},
 		Aliases:             []string{"mislata"},
+	},
+	{
+		ID:                  "bicing",
+		GBFSSystemID:        "bike_barcelona",
+		Name:                "Bicing",
+		City:                "Barcelona",
+		Region:              "Cataluña",
+		GBFSVersion:         "3.0",
+		AccessType:          "municipal",
+		DefaultNearby:       true,
+		DiscoveryURL:        "https://barcelona.publicbikesystem.net/customer/gbfs/v3.0/gbfs.json",
+		WebsiteURL:          "https://www.bicing.barcelona/",
+		CenterLat:           41.3994,
+		CenterLon:           2.1676,
+		CoverageRadiusKm:    35,
+		AllowedHosts:        []string{"barcelona.publicbikesystem.net"},
+		AllowedPathPrefixes: []string{"/customer/gbfs/"},
+		Aliases:             []string{"bike_barcelona", "bicing barcelona"},
 	},
 	{
 		ID:                  "bicinrivas",
@@ -478,7 +495,7 @@ func cloneSystem(s SystemInfo) SystemInfo {
 	return cp
 }
 
-// AllSystems returns a defensive copy of all 25 embedded Spanish public bike-sharing systems.
+// AllSystems returns a defensive copy of all 26 embedded Spanish public bike-sharing systems.
 func AllSystems() []SystemInfo {
 	out := make([]SystemInfo, len(embeddedSystems))
 	for i, s := range embeddedSystems {
@@ -515,28 +532,19 @@ func ListSystems(filter SystemFilter) (*SystemsResult, error) {
 		Count:         len(out),
 		Systems:       out,
 		Notes: []string{
-			BicingExclusionNote,
-			"Registry includes 23 municipal/metropolitan services, lovesharing (commercial/hotel-hosted network in Canarias), and bizkaibizi4 (demo/pilot feed excluded from unscoped nearby discovery).",
+			"Registry includes 24 municipal/metropolitan services, lovesharing (commercial/hotel-hosted network in Canarias), and bizkaibizi4 (demo/pilot feed excluded from unscoped nearby discovery).",
 		},
 		Source: SourceRegistry,
 	}, nil
 }
 
 // ResolveSystem resolves a caller-provided system identifier (canonical ID, MobilityData GBFS ID,
-// display name, or unambiguous alias/city) against the embedded 25-system registry.
+// display name, or unambiguous alias/city) against the embedded 26-system registry.
 func ResolveSystem(raw string) (SystemInfo, error) {
 	if err := validateSystemToken(raw); err != nil {
 		return SystemInfo{}, err
 	}
 	q := FoldText(raw)
-
-	// Explicitly explain the intentional Bicing Barcelona exclusion instead of a generic error.
-	if q == "bicing" || q == "bike_barcelona" || q == "bicing barcelona" {
-		return SystemInfo{}, &NotFoundError{
-			Code:    "not_found",
-			Message: "system 'bicing' is intentionally excluded to avoid overlap with samuelcorsan/reforma-digital issue #267 (use 'ambici' for metropolitan Barcelona)",
-		}
-	}
 
 	// Pass 1: exact canonical ID or MobilityData GBFS system ID match.
 	for _, s := range embeddedSystems {
