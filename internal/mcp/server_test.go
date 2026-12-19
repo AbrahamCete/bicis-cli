@@ -169,8 +169,8 @@ func TestMCPHardeningValidationAndErrors(t *testing.T) {
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"bicis_nearby_stations","arguments":{"lat":-3.7038,"lon":40.4168}}}`,
 		// Unknown argument rejected
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"bicis_system_summary","arguments":{"system":"bicimad","extra":true}}}`,
-		// Bicing excluded -> tool isError: true (not_found) with ZERO upstream hits!
-		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"bicis_system_summary","arguments":{"system":"bicing"}}}`,
+		// Unknown system -> tool isError: true (not_found) with ZERO upstream hits!
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"bicis_system_summary","arguments":{"system":"nonexistent"}}}`,
 	}, defaultServeOptions())
 
 	if hits.Load() != 0 {
@@ -202,7 +202,7 @@ func TestMCPHardeningValidationAndErrors(t *testing.T) {
 	}
 	var tc16 toolCallResult
 	if err := json.Unmarshal(byID["16"].Result, &tc16); err != nil || !tc16.IsError {
-		t.Fatalf("expected isError=true for excluded bicing, got %+v", byID["16"])
+		t.Fatalf("expected isError=true for unknown system, got %+v", byID["16"])
 	}
 }
 

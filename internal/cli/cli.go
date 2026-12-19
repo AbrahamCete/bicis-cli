@@ -694,7 +694,7 @@ Usage:
   bicis <command> [flags]
 
 Commands:
-  systems                         List the 25 registered Spanish GBFS bike-sharing systems (offline registry)
+  systems                         List the 26 registered Spanish GBFS bike-sharing systems (offline registry)
   stations                        List live stations & availability for one system
   status                          Fetch live availability for a specific station ID
   nearby                          Find nearest live stations around WGS84 Spain coordinates
@@ -720,9 +720,9 @@ func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "systems":
 		return "Usage: bicis systems [--city <name>] [--region <name>] [--version 2.3|3.0] [--human]\n" +
-			"List the 25 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (no network call).\n" +
-			"Includes 23 municipal/metropolitan services, lovesharing (commercial/hotel-hosted Canarias network), and bizkaibizi4 (demo feed excluded from unscoped nearby).\n" +
-			"Note: Barcelona Bicing is intentionally excluded due to samuelcorsan/reforma-digital issue #267; metropolitan AMBici is included.\n", true
+			"List the 26 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (no network call).\n" +
+			"Includes 24 municipal/metropolitan services, lovesharing (commercial/hotel-hosted Canarias network), and bizkaibizi4 (demo feed excluded from unscoped nearby).\n" +
+			"Barcelona Bicing and metropolitan AMBici are separate networks.\n", true
 	case "stations":
 		return "Usage: bicis stations --system <id> [--query <text>] [--min-bikes <n>] [--min-docks <n>]\n" +
 			"       [--renting-only] [--sort name|bikes|docks|capacity] [--limit 50] [--offset 0] [--human] [--timeout 20s]\n" +

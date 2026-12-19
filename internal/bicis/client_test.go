@@ -17,17 +17,43 @@ import (
 
 func TestRegistryIntegrity(t *testing.T) {
 	all := AllSystems()
-	if len(all) != 25 {
-		t.Fatalf("expected 25 Spanish public bike-sharing systems, got %d", len(all))
+	if len(all) != 26 {
+		t.Fatalf("expected 26 Spanish public bike-sharing systems, got %d", len(all))
 	}
 	seenID := make(map[string]bool)
 	seenGBFS := make(map[string]bool)
+	foundBicing := false
+	foundAMBici := false
 	for _, s := range all {
 		if s.ID == "" || s.Name == "" || s.City == "" || s.Region == "" {
 			t.Fatalf("incomplete registry entry: %+v", s)
 		}
-		if s.ID == "bicing" || s.GBFSSystemID == "bike_barcelona" {
-			t.Fatalf("Barcelona Bicing must not be in registry (issue #267)")
+		if s.ID == "bicing" {
+			foundBicing = true
+			if s.GBFSSystemID != "bike_barcelona" || s.Name != "Bicing" || s.City != "Barcelona" || s.Region != "Cataluña" {
+				t.Fatalf("unexpected Bicing registry identity: %+v", s)
+			}
+			if s.GBFSVersion != "3.0" || s.AccessType != "municipal" || !s.DefaultNearby {
+				t.Fatalf("unexpected Bicing registry classification: %+v", s)
+			}
+			if s.DiscoveryURL != "https://barcelona.publicbikesystem.net/customer/gbfs/v3.0/gbfs.json" {
+				t.Fatalf("unexpected Bicing discovery URL: %q", s.DiscoveryURL)
+			}
+			if s.WebsiteURL != "https://www.bicing.barcelona/" {
+				t.Fatalf("unexpected Bicing website: %q", s.WebsiteURL)
+			}
+			if len(s.AllowedHosts) != 1 || s.AllowedHosts[0] != "barcelona.publicbikesystem.net" {
+				t.Fatalf("unexpected Bicing AllowedHosts: %v", s.AllowedHosts)
+			}
+			if len(s.AllowedPathPrefixes) != 1 || s.AllowedPathPrefixes[0] != "/customer/gbfs/" {
+				t.Fatalf("unexpected Bicing AllowedPathPrefixes: %v", s.AllowedPathPrefixes)
+			}
+		}
+		if s.ID == "ambici" {
+			foundAMBici = true
+			if s.GBFSSystemID != "nextbike_bs" || s.City != "Barcelona metropolitana" {
+				t.Fatalf("AMBici must remain a separate metropolitan system: %+v", s)
+			}
 		}
 		if seenID[s.ID] {
 			t.Fatalf("duplicate registry ID %q", s.ID)
@@ -50,6 +76,12 @@ func TestRegistryIntegrity(t *testing.T) {
 			t.Fatalf("system %s has unexpected GBFSVersion %q", s.ID, s.GBFSVersion)
 		}
 	}
+	if !foundBicing {
+		t.Fatal("expected Bicing in the embedded registry")
+	}
+	if !foundAMBici {
+		t.Fatal("expected AMBici to remain in the embedded registry")
+	}
 }
 
 func TestResolveSystem(t *testing.T) {
@@ -65,7 +97,11 @@ func TestResolveSystem(t *testing.T) {
 		{name: "alias city", input: "Valencia", wantID: "valenbisi"},
 		{name: "accent insensitive", input: "A Coruna", wantID: "bicicoruna"},
 		{name: "sitycleta alias", input: "Sítycleta", wantID: "moxsi"},
-		{name: "bicing excluded explicitly", input: "bicing", wantCode: "not_found"},
+		{name: "bicing canonical id", input: "bicing", wantID: "bicing"},
+		{name: "bicing gbfs id", input: "bike_barcelona", wantID: "bicing"},
+		{name: "bicing barcelona alias", input: "bicing barcelona", wantID: "bicing"},
+		{name: "barcelona city resolves to bicing", input: "barcelona", wantID: "bicing"},
+		{name: "ambici remains metropolitan barcelona", input: "Barcelona metropolitana", wantID: "ambici"},
 		{name: "unknown system", input: "nonexistent", wantCode: "not_found"},
 		{name: "ambiguous city", input: "Bilbao / Bizkaia", wantCode: "ambiguous"},
 		{name: "blank system", input: "   ", wantVal: true},
@@ -90,9 +126,6 @@ func TestResolveSystem(t *testing.T) {
 				if nfe.ErrorCode() != tt.wantCode {
 					t.Fatalf("ErrorCode() = %q, want %q (msg=%q)", nfe.ErrorCode(), tt.wantCode, nfe.Message)
 				}
-				if tt.input == "bicing" && !strings.Contains(nfe.Message, "#267") {
-					t.Fatalf("expected issue #267 explanation for bicing, got %q", nfe.Message)
-				}
 				return
 			}
 			if err != nil {
@@ -110,15 +143,15 @@ func TestListSystemsFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSystems all: %v", err)
 	}
-	if all.Count != 25 || all.TotalRegistry != 25 {
-		t.Fatalf("got count=%d total=%d, want 25/25", all.Count, all.TotalRegistry)
+	if all.Count != 26 || all.TotalRegistry != 26 {
+		t.Fatalf("got count=%d total=%d, want 26/26", all.Count, all.TotalRegistry)
 	}
 
 	v3, err := ListSystems(SystemFilter{Version: "3.0"})
 	if err != nil {
 		t.Fatalf("ListSystems v3: %v", err)
 	}
-	if v3.Count == 0 || v3.Count >= 25 {
+	if v3.Count == 0 || v3.Count >= 26 {
 		t.Fatalf("expected subset of v3.0 systems, got %d", v3.Count)
 	}
 	for _, s := range v3.Systems {
@@ -305,6 +338,38 @@ func newMockGBFSServer(t *testing.T) *httptest.Server {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":"maintenance"}`))
 
+		// GBFS v3.0 fixture matching live Bicing: localized names, num_vehicles_available, ttl 0
+		case "/bicing/gbfs.json":
+			fmt.Fprintf(w, `{
+				"last_updated": "2026-12-19T10:35:07Z",
+				"ttl": 0,
+				"version": "3.0",
+				"data": {"feeds": [
+					{"name": "station_information", "url": "%s/bicing/info"},
+					{"name": "station_status", "url": "%s/bicing/status"}
+				]}
+			}`, origin, origin)
+		case "/bicing/info":
+			fmt.Fprint(w, `{
+				"last_updated": "2026-12-19T10:35:19Z",
+				"ttl": 0,
+				"version": "3.0",
+				"data": {"stations": [
+					{"station_id": "1", "name": [{"text": "GRAN VIA CORTS CATALANES, 760", "language": "ca"}, {"text": "GRAN VIA CORTS CATALANES, 760", "language": "en"}, {"text": "GRAN VIA CORTS CATALANES, 760", "language": "es"}], "short_name": [{"text": "1", "language": "ca"}, {"text": "1", "language": "es"}], "address": "GRAN VIA CORTS CATALANES, 760", "lat": 41.3979779, "lon": 2.1801069, "capacity": 46, "is_charging_station": true, "is_virtual_station": false},
+					{"station_id": "64", "name": [{"text": "PL. CATALUNYA, 10-11 (LA RAMBLA)", "language": "ca"}, {"text": "PL. CATALUNYA, 10-11 (LA RAMBLA)", "language": "es"}], "short_name": [{"text": "64", "language": "es"}], "lat": 41.3874, "lon": 2.1686, "capacity": 27}
+				]}
+			}`)
+		case "/bicing/status":
+			fmt.Fprint(w, `{
+				"last_updated": "2026-12-19T10:35:20Z",
+				"ttl": 0,
+				"version": "3.0",
+				"data": {"stations": [
+					{"station_id": "1", "num_vehicles_available": 4, "num_vehicles_disabled": 1, "num_docks_available": 41, "num_docks_disabled": 0, "is_installed": true, "is_renting": true, "is_returning": true, "last_reported": "2026-12-19T10:34:05.377Z", "vehicle_types_available": [{"vehicle_type_id": "FIT", "count": 1}, {"vehicle_type_id": "BOOST", "count": 1}, {"vehicle_type_id": "ICONIC", "count": 1}, {"vehicle_type_id": "EFIT", "count": 1}]},
+					{"station_id": "64", "num_vehicles_available": 9, "num_docks_available": 18, "is_installed": true, "is_renting": true, "is_returning": true, "last_reported": "2026-12-19T10:34:10Z", "vehicle_types_available": [{"vehicle_type_id": "FIT", "count": 2}, {"vehicle_type_id": "ICONIC", "count": 7}]}
+				]}
+			}`)
+
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -464,6 +529,65 @@ func TestClientGBFSv30StationsStatusSummaryAndNearby(t *testing.T) {
 	}
 }
 
+func TestClientBicingGBFSv30Fixture(t *testing.T) {
+	srv := newMockGBFSServer(t)
+	defer srv.Close()
+
+	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+	res, err := c.Stations(context.Background(), "bike_barcelona", StationsOptions{Sort: "name", Limit: 10})
+	if err != nil {
+		t.Fatalf("Stations(bicing) failed: %v", err)
+	}
+	if res.System.ID != "bicing" || res.Feed.GBFSVersion != "3.0" {
+		t.Fatalf("unexpected Bicing stations envelope: system=%s version=%s", res.System.ID, res.Feed.GBFSVersion)
+	}
+	if res.Feed.StationStatusTTL == nil || *res.Feed.StationStatusTTL != 0 {
+		t.Fatalf("expected Bicing status ttl 0, got %v", res.Feed.StationStatusTTL)
+	}
+	if res.Feed.LastUpdated != "2026-12-19T10:35:20Z" {
+		t.Fatalf("expected RFC 3339 status last_updated, got %q", res.Feed.LastUpdated)
+	}
+	if res.Count != 2 {
+		t.Fatalf("expected 2 fixture stations, got %d", res.Count)
+	}
+	byID := map[string]Station{}
+	for _, st := range res.Stations {
+		byID[st.StationID] = st
+	}
+	s1 := byID["1"]
+	if s1.Name != "GRAN VIA CORTS CATALANES, 760" || s1.ShortName != "1" {
+		t.Fatalf("expected localized Spanish Bicing name, got %+v", s1)
+	}
+	if s1.BikesAvailable == nil || *s1.BikesAvailable != 4 {
+		t.Fatalf("expected num_vehicles_available=4, got %v", s1.BikesAvailable)
+	}
+	if s1.DocksAvailable == nil || *s1.DocksAvailable != 41 {
+		t.Fatalf("expected num_docks_available=41, got %v", s1.DocksAvailable)
+	}
+	if s1.IsRenting == nil || !*s1.IsRenting || s1.IsReturning == nil || !*s1.IsReturning || s1.IsInstalled == nil || !*s1.IsInstalled {
+		t.Fatalf("expected explicit Bicing service flags, got %+v", s1)
+	}
+	if len(s1.VehicleTypesAvailable) != 4 {
+		t.Fatalf("expected FIT/BOOST/ICONIC/EFIT breakdown, got %+v", s1.VehicleTypesAvailable)
+	}
+
+	st, err := c.StationStatus(context.Background(), "bicing barcelona", "64")
+	if err != nil {
+		t.Fatalf("StationStatus(bicing, 64) failed: %v", err)
+	}
+	if st.Station.Name != "PL. CATALUNYA, 10-11 (LA RAMBLA)" || st.Station.BikesAvailable == nil || *st.Station.BikesAvailable != 9 {
+		t.Fatalf("unexpected Bicing station status: %+v", st.Station)
+	}
+
+	sum, err := c.Summary(context.Background(), "bicing")
+	if err != nil {
+		t.Fatalf("Summary(bicing) failed: %v", err)
+	}
+	if sum.TotalStations != 2 || sum.TotalBikesAvailable == nil || *sum.TotalBikesAvailable != 13 {
+		t.Fatalf("unexpected Bicing summary: %+v", sum)
+	}
+}
+
 func TestSSRFOriginGuardAndRedirects(t *testing.T) {
 	t.Run("discovery feed pointing to external host blocked", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +645,30 @@ func TestSSRFOriginGuardAndRedirects(t *testing.T) {
 		}
 		if _, err := pol.validateURL("https://madrid.publicbikesystem.net/customer/gbfs/v3.0/station_status", "station_status"); err != nil {
 			t.Fatalf("expected exact verified origin to pass, got %v", err)
+		}
+	})
+
+	t.Run("production origin policy pins Bicing host and path prefix", func(t *testing.T) {
+		c := NewClient()
+		sys, err := ResolveSystem("bicing")
+		if err != nil {
+			t.Fatalf("ResolveSystem(bicing): %v", err)
+		}
+		_, pol, err := c.systemEndpointAndPolicy(sys)
+		if err != nil {
+			t.Fatalf("systemEndpointAndPolicy: %v", err)
+		}
+		if _, err := pol.validateURL("http://barcelona.publicbikesystem.net/customer/gbfs/v3.0/station_status", "station_status"); err == nil {
+			t.Fatal("expected Bicing http downgrade to be blocked")
+		}
+		if _, err := pol.validateURL("https://madrid.publicbikesystem.net/customer/gbfs/v3.0/station_status", "station_status"); err == nil {
+			t.Fatal("expected foreign PBSC host to be blocked for Bicing")
+		}
+		if _, err := pol.validateURL("https://barcelona.publicbikesystem.net/other/station_status", "station_status"); err == nil {
+			t.Fatal("expected Bicing path outside /customer/gbfs/ to be blocked")
+		}
+		if _, err := pol.validateURL("https://barcelona.publicbikesystem.net/customer/gbfs/v3.0/station_status", "station_status"); err != nil {
+			t.Fatalf("expected verified Bicing origin to pass, got %v", err)
 		}
 	})
 }
@@ -669,7 +817,7 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 	}
 
 	c := NewClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	// 1. Live GBFS v2.3 system (AMBici - metropolitan Barcelona)
@@ -752,5 +900,59 @@ func TestLiveSpanishGBFSFeeds(t *testing.T) {
 			t.Fatalf("expected per-system freshness metadata in live Nearby result")
 		}
 		t.Logf("Nearby Sol: count=%d closest=%s (%dm)", near.Count, near.Stations[0].Name, near.Stations[0].DistanceM)
+	})
+
+	// 6. Live GBFS v3.0 system (Bicing - Barcelona)
+	t.Run("GBFS v3.0 Bicing", func(t *testing.T) {
+		res, err := c.Stations(ctx, "bicing", StationsOptions{Sort: "name", Limit: 3})
+		if err != nil {
+			t.Fatalf("live Stations(bicing) failed: %v", err)
+		}
+		if res.Feed.GBFSVersion != "3.0" {
+			t.Fatalf("expected Bicing GBFSVersion 3.0, got %q", res.Feed.GBFSVersion)
+		}
+		if res.TotalStations < 400 || res.Count != 3 {
+			t.Fatalf("unexpected live Bicing result: total=%d count=%d", res.TotalStations, res.Count)
+		}
+		if res.Stations[0].Name == "" || res.Stations[0].BikesAvailable == nil {
+			t.Fatalf("expected live Bicing station name and num_vehicles_available, got %+v", res.Stations[0])
+		}
+		sum, err := c.Summary(ctx, "bike_barcelona")
+		if err != nil {
+			t.Fatalf("live Summary(bicing) failed: %v", err)
+		}
+		if sum.TotalStations < 400 || sum.TotalBikesAvailable == nil || sum.TotalDocksAvailable == nil {
+			t.Fatalf("unexpected live Bicing summary: %+v", sum)
+		}
+		t.Logf("Bicing live: version=%s stations=%d bikes=%d docks=%d ttl=%v updated=%s",
+			sum.Feed.GBFSVersion, sum.TotalStations, *sum.TotalBikesAvailable, *sum.TotalDocksAvailable, sum.Feed.StationStatusTTL, sum.Feed.StationStatusUpdated)
+	})
+
+	// 7. Live Nearby around Plaça de Catalunya: Bicing city stations plus AMBici candidates
+	t.Run("Live Nearby Barcelona", func(t *testing.T) {
+		near, err := c.Nearby(ctx, 41.3874, 2.1686, NearbyOptions{RadiusKm: 0.5, Limit: 5})
+		if err != nil {
+			t.Fatalf("live Nearby Barcelona failed: %v", err)
+		}
+		hasBicing, hasAMBici := false, false
+		for _, id := range near.CandidateSystems {
+			if id == "bicing" {
+				hasBicing = true
+			}
+			if id == "ambici" {
+				hasAMBici = true
+			}
+		}
+		if !hasBicing || !hasAMBici {
+			t.Fatalf("expected nearby candidates to include bicing and ambici, got %v", near.CandidateSystems)
+		}
+		if near.Count == 0 {
+			t.Fatalf("expected live Bicing stations near Plaça de Catalunya")
+		}
+		if near.Stations[0].SystemID != "bicing" {
+			t.Fatalf("expected closest Plaça de Catalunya station to belong to Bicing, got %+v", near.Stations[0])
+		}
+		t.Logf("Nearby Plaça Catalunya: count=%d closest=%s (%s, %dm) candidates=%v",
+			near.Count, near.Stations[0].Name, near.Stations[0].SystemID, near.Stations[0].DistanceM, near.CandidateSystems)
 	})
 }

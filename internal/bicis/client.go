@@ -84,7 +84,7 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 	}
 }
 
-// Client is a hardened read-only HTTP client for Spain's 25 public GBFS bike-sharing feeds.
+// Client is a hardened read-only HTTP client for Spain's 26 public GBFS bike-sharing feeds.
 type Client struct {
 	baseURL          string
 	baseURLErr       error
@@ -358,7 +358,7 @@ func (c *Client) systemEndpointAndPolicy(sys SystemInfo) (string, originPolicy, 
 	return sys.DiscoveryURL, pol, nil
 }
 
-// Systems returns the filtered static registry of Spain's 25 public bike-sharing systems (no network I/O).
+// Systems returns the filtered static registry of Spain's 26 public bike-sharing systems (no network I/O).
 func (c *Client) Systems(filter SystemFilter) (*SystemsResult, error) {
 	return ListSystems(filter)
 }
@@ -760,7 +760,7 @@ func (c *Client) Nearby(ctx context.Context, lat, lon float64, opts NearbyOption
 	}
 
 	if len(candidates) == 0 {
-		notes = append(notes, "no registered public bike-sharing system operates near these coordinates (note: Barcelona Bicing is excluded per issue #267)")
+		notes = append(notes, "no registered public bike-sharing system operates near these coordinates")
 		return &NearbyResult{
 			Lat:              lat,
 			Lon:              lon,
