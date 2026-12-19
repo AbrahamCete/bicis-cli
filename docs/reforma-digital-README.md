@@ -46,11 +46,6 @@ aviso explícito si latitud y longitud parecen invertidas.
   `Retry-After` acotado (<= 5 s; vacío falla en cerrado). Los datos proceden de los operadores
   PBSC, Nextbike, Cyclocity, Fifteen y Ganxeta.
 
-## Solapes
-
-No existe otro cliente multisistema de bicicleta compartida española en `packages/` ni `clis/`.
-Bicing Barcelona y AMBici se consultan como sistemas independientes.
-
 ## Al mover `upstream/`
 
 `upstream/` apunta al último commit revisado de `bicis-cli`. Al actualizar, comprueba que
