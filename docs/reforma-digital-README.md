@@ -1,8 +1,8 @@
 # bicis-cli
 
 [bicis-cli](https://github.com/AbrahamCete/bicis-cli), de AbrahamCete (MIT): consulta en tiempo
-real de la red de bicicleta compartida en España mediante feeds **GBFS v2.3 y v3.0** de 25 sistemas
-del catálogo MobilityData (~2.650 estaciones en diciembre de 2026; el recuento varía por operador).
+real de la red de bicicleta compartida en España mediante feeds **GBFS v2.3 y v3.0** de 26 sistemas
+del catálogo MobilityData (~3.200 estaciones el 19 de diciembre de 2026; el recuento varía por operador).
 Emite JSON en las órdenes de datos y `version` (`--human` para texto saneado, `help` en texto plano
 y `mcp` en JSON-RPC 2.0 por stdio) con códigos de salida estables (`0`, `1`, `2`, `3`). Incluye
 catálogo local (`systems`), listado en vivo (`stations`), estado puntual (`status`), proximidad
@@ -21,13 +21,13 @@ aviso explícito si latitud y longitud parecen invertidas.
 
 ## Límites y fuente de datos
 
-- **Cobertura, clasificación y exclusión de Bicing**: embebe 25 sistemas españoles de MobilityData
-  GBFS: 23 servicios públicos municipales/metropolitanos (`ambici`, `bibo`, `biciarteixo`,
-  `bicicoruna`, `bicilog`, `bicimad`, `bicimislata`, `bicinrivas`, `bicipalma`, `biki`,
+- **Cobertura y clasificación**: embebe 26 sistemas españoles de MobilityData
+  GBFS: 24 servicios públicos municipales/metropolitanos (`ambici`, `bibo`, `biciarteixo`,
+  `bicicoruna`, `bicilog`, `bicimad`, `bicimislata`, `bicing`, `bicinrivas`, `bicipalma`, `biki`,
   `bilbaobizi`, `bizi`, `bizkaibizi`, `dbizi`, `ganxeta`, `moxsi`, `mugibike`, `nextbike-leon`,
   `roquebike`, `sevici`, `torrentbici`, `tuebici`, `valenbisi`), más `lovesharing` (red comercial
-  en Canarias) y `bizkaibizi4` (feed piloto/demo excluido del `nearby` sin `--system`). **Bicing
-  (Barcelona) queda excluido** por solape con la issue #267; sí se incluye AMBici. Quedan fuera
+  en Canarias) y `bizkaibizi4` (feed piloto/demo excluido del `nearby` sin `--system`). Bicing
+  (Barcelona) y AMBici (área metropolitana) son redes distintas. Quedan fuera
   flotas privadas de patinetes, motos o coches compartidos.
 - **Disponibilidad utilizable y frescura por fuente**: normaliza GBFS v2.3 y v3.0 seleccionando
   campos según la versión declarada y sin fabricar `0` ni `false`. Los filtros `--min-bikes` y
@@ -48,8 +48,8 @@ aviso explícito si latitud y longitud parecen invertidas.
 
 ## Solapes
 
-No existe otro cliente multisistema de bicicleta compartida española en `packages/` ni `clis/`;
-Bicing Barcelona se excluye por la issue #267.
+No existe otro cliente multisistema de bicicleta compartida española en `packages/` ni `clis/`.
+Bicing Barcelona y AMBici se consultan como sistemas independientes.
 
 ## Al mover `upstream/`
 

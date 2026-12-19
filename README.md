@@ -1,10 +1,10 @@
 # bicis-cli
 
-Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for Spain's bike-sharing network across **25 Spanish GBFS v2.3 & v3.0 systems** (~2,650 live stations as of December 2026; counts vary by operator).
+Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for Spain's bike-sharing network across **26 Spanish GBFS v2.3 & v3.0 systems** (~3,200 live stations as of 19 December 2026; counts vary by operator).
 
-## Scope & Bicing Exclusion
+## Scope
 
-`bicis-cli` embeds a verified static registry of 25 Spanish bike-sharing feeds from the official [MobilityData GBFS catalog](https://github.com/MobilityData/gbfs): **23 municipal/metropolitan public services**, plus `lovesharing` (commercial/hotel-hosted Canarias network) and `bizkaibizi4` (secondary BizkaiBizi 4.0 demo/pilot feed, excluded from unscoped `nearby` discovery unless explicitly requested with `--system bizkaibizi4`).
+`bicis-cli` embeds a verified static registry of 26 Spanish bike-sharing feeds from the official [MobilityData GBFS catalog](https://github.com/MobilityData/gbfs): **24 municipal/metropolitan public services**, plus `lovesharing` (commercial/hotel-hosted Canarias network) and `bizkaibizi4` (secondary BizkaiBizi 4.0 demo/pilot feed, excluded from unscoped `nearby` discovery unless explicitly requested with `--system bizkaibizi4`).
 
 | ID | System | City | Region | GBFS | Access |
 |---|---|---|---|---|---|
@@ -15,6 +15,7 @@ Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for S
 | `bicilog` | BiciLOG | Logroño | La Rioja | 2.3 | municipal |
 | `bicimad` | BiciMAD | Madrid | Comunidad de Madrid | 3.0 | municipal |
 | `bicimislata` | BiciMislata | Mislata | Comunitat Valenciana | 2.3 | municipal |
+| `bicing` | Bicing | Barcelona | Cataluña | 3.0 | municipal |
 | `bicinrivas` | BicinRivas | Rivas-Vaciamadrid | Comunidad de Madrid | 3.0 | municipal |
 | `bicipalma` | BiciPalma | Palma | Illes Balears | 2.3 | municipal |
 | `biki` | BIKI | Valladolid | Castilla y León | 3.0 | municipal |
@@ -34,7 +35,7 @@ Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for S
 | `tuebici` | TUeBICI | Santander | Cantabria | 2.3 | municipal |
 | `valenbisi` | Valenbisi | Valencia | Comunitat Valenciana | 3.0 | municipal |
 
-- **Barcelona Bicing is intentionally excluded** to avoid overlap with `samuelcorsan/reforma-digital` issue #267 (metropolitan Barcelona **AMBici** is included).
+- Barcelona **Bicing** (`bicing`) and metropolitan **AMBici** (`ambici`) are separate networks and stay independently addressable.
 - Private scooter, moped, car-sharing, and unrelated micromobility fleets (Bird, Cooltra, Getaround, Donkey Republic) are excluded.
 
 ## Installation
@@ -56,7 +57,7 @@ CGO_ENABLED=0 go build -o bicis ./cmd/bicis
 All data commands and `version` emit JSON by default (`--human` prints terminal-sanitized human output; `help` prints plain text; `mcp` speaks JSON-RPC 2.0 over stdio).
 
 ```bash
-# List all 25 registered Spanish public bike-sharing systems (offline)
+# List all 26 registered Spanish public bike-sharing systems (offline)
 bicis systems
 bicis systems --region "País Vasco" --human
 bicis systems --version 3.0
@@ -80,7 +81,7 @@ bicis summary --system valenbisi --human
 
 `bicis mcp` runs a strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout with five tools (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`):
 
-- `bicis_list_systems` — list/filter the 25 Spanish public bike-sharing systems (offline).
+- `bicis_list_systems` — list/filter the 26 Spanish public bike-sharing systems (offline).
 - `bicis_list_stations` — live merged `station_information` + `station_status` with filtering, sorting, and pagination.
 - `bicis_station_status` — live availability and metadata for a single `station_id`.
 - `bicis_nearby_stations` — nearest live stations around Spain WGS84 coordinates (bounded candidate fan-out + full-precision Haversine distance).

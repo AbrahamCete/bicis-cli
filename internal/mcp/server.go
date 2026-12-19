@@ -1374,7 +1374,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "bicis_list_systems",
-			Description: "List the 25 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (offline; 23 municipal/metropolitan services, lovesharing commercial Canarias network, and bizkaibizi4 demo feed excluded from unscoped nearby; Barcelona Bicing excluded per issue #267). Optionally filter by city, region, or GBFS version.",
+			Description: "List the 26 Spanish GBFS bike-sharing systems in the embedded MobilityData registry (offline; 24 municipal/metropolitan services, lovesharing commercial Canarias network, and bizkaibizi4 demo feed excluded from unscoped nearby). Optionally filter by city, region, or GBFS version.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
