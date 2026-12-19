@@ -61,8 +61,18 @@ func TestCLISystemsVersionAndHelp(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &sysRes); err != nil {
 		t.Fatalf("systems JSON invalid: %v", err)
 	}
-	if sysRes.Count != 25 {
-		t.Fatalf("expected 25 systems, got %d", sysRes.Count)
+	if sysRes.Count != 26 {
+		t.Fatalf("expected 26 systems, got %d", sysRes.Count)
+	}
+	foundBicing := false
+	for _, s := range sysRes.Systems {
+		if s.ID == "bicing" {
+			foundBicing = true
+			break
+		}
+	}
+	if !foundBicing {
+		t.Fatal("expected bicis systems to include Bicing")
 	}
 
 	stdout.Reset()
@@ -168,7 +178,7 @@ func TestCLIValidationExitCodesAndStdoutPropagation(t *testing.T) {
 		{name: "empty value flag exit 2", args: []string{"stations", "--system="}, wantExit: ExitUsage, wantText: "must not be empty"},
 		{name: "leading zero limit exit 2", args: []string{"stations", "--system", "bicimad", "--limit", "010"}, wantExit: ExitUsage, wantText: "leading zeros"},
 		{name: "option-like value rejected", args: []string{"nearby", "--lat", "40.4", "--lon", "--human"}, wantExit: ExitUsage, wantText: "requires a value"},
-		{name: "bicing exit 3", args: []string{"summary", "--system", "bicing"}, wantExit: ExitNotFound, wantText: "#267"},
+		{name: "unknown system exit 3", args: []string{"summary", "--system", "nonexistent"}, wantExit: ExitNotFound, wantText: "not_found"},
 		{name: "missing station exit 3", args: []string{"status", "--system", "bicimad", "--station", "99999"}, wantExit: ExitNotFound, wantText: "not_found"},
 		{name: "upstream 429 exit 1", args: []string{"summary", "--system", "valenbisi"}, wantExit: ExitUpstream, wantText: "rate_limited"},
 		{name: "unknown command exit 2", args: []string{"foobar"}, wantExit: ExitUsage, wantText: "unknown command"},
